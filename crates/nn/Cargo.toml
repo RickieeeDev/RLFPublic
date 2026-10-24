@@ -1,0 +1,8 @@
+[package]
+name = "rlf-nn"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rlf-common.workspace = true
+rayon.workspace = true

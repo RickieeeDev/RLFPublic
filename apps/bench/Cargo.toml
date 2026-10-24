@@ -1,0 +1,10 @@
+[package]
+name = "bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rlf-common.workspace = true
+rlf-nn.workspace = true
+rocketsim.workspace = true
+rayon.workspace = true

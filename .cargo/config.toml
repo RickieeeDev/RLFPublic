@@ -1,0 +1,3 @@
+# Compile for this machine's CPU (Zen 4: AVX-512 + FMA). The GEMM kernels rely on hardware FMA.
+[build]
+rustflags = ["-C", "target-cpu=native"]
