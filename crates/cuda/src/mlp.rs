@@ -123,18 +123,28 @@ impl GpuMlp {
         self.delta_prev.ensure(batch * max_dim);
         self.delta.copy_from(d_out, batch * self.out_dim());
 
+        // The output layer's derivative and bias gradient run as their own passes; every hidden
+        // layer's are fused into the dX GEMM of the layer above it
+        let mut db_done = false;
         for l in (0..n).rev() {
             let (i, o) = (self.dims[l], self.dims[l + 1]);
             let (w, b) = self.ranges[l];
-            let act = self.act(l);
-            ops::act_backward(&self.gpu, batch * o, act, self.acts[l + 1].ptr(), self.delta.ptr());
+            if l + 1 == n {
+                let act = self.act(l);
+                ops::act_backward(&self.gpu, batch * o, act, self.acts[l + 1].ptr(), self.delta.ptr());
+            }
             // dW (o × i) = dZᵀ · X, with dZ stored (batch × o) and X (batch × i)
             ops::gemm(&self.gpu, &mut self.scratch, Layout::Tn, o, i, batch, self.delta.ptr(), self.acts[l].ptr(), grads.at(w), None, accumulate, Activation::Identity);
-            ops::col_sums(&self.gpu, &mut self.scratch, batch, o, self.delta.ptr(), grads.at(b), accumulate);
+            if !db_done {
+                ops::col_sums(&self.gpu, &mut self.scratch, batch, o, self.delta.ptr(), grads.at(b), accumulate);
+            }
+            db_done = false;
             if l > 0 {
-                // dX (batch × i) = dZ (batch × o) · W (o × i)
-                ops::gemm(&self.gpu, &mut self.scratch, Layout::Nn, batch, i, o, self.delta.ptr(), self.params.at(w), self.delta_prev.ptr(), None, false, Activation::Identity);
+                // dZ of layer l - 1 (batch × i) = (dZ · W) ⊙ f'(its output), plus its bias gradient
+                let ep = ops::Epilogue { grad_of: Some((self.acts[l].ptr(), self.act(l - 1))), col_sums: Some((grads.at(self.ranges[l - 1].1), accumulate)) };
+                ops::gemm_ex(&self.gpu, &mut self.scratch, Layout::Nn, batch, i, o, self.delta.ptr(), self.params.at(w), self.delta_prev.ptr(), None, false, Activation::Identity, ep);
                 std::mem::swap(&mut self.delta, &mut self.delta_prev);
+                db_done = true;
             }
         }
     }

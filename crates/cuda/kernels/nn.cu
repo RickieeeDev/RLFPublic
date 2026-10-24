@@ -8,7 +8,6 @@
 #include <stdint.h>
 
 #define BM 128
-#define BN 64
 #define BK 16
 #define TM 8
 #define TN 4
@@ -53,35 +52,56 @@ __device__ __forceinline__ float act_fwd(int code, float p, float x) {
 // C (M x N) = A' (M x K) . B' (K x N), where
 //   AT = false: A stored M x K (row-major), AT = true: A stored K x M
 //   BT = false: B stored N x K,             BT = true: B stored K x N
-// Grid: (ceil(N / BN), ceil(M / BM), splits). Each z slice covers k in [z * k_chunk, ...).
-// With part_hi != null the slice writes its double-word partial sums there (layout [z][M][N]),
-// otherwise it finishes: + bias[col], + old C if accumulate, then the activation.
+// Block tile BM x BNW (BNW = 64 with 256 threads, or 128 with 512 threads); each thread computes
+// TM x TN outputs. Grid: (ceil(N / BNW), ceil(M / BM), splits); z slice covers k in
+// [z * k_chunk, ...). With part_hi != null the slice writes its double-word partial sums there
+// (layout [z][M][N]); otherwise it finishes the output:
+//   v = act(acc + bias[col] + (accumulate ? old C : 0))
+//   if gy:     v *= act'(gy) for activation `gact` (from its output gy: the backward pass, fused;
+//              same operations as the act_backward kernel, so bit-identical to running it after)
+//   if cs_hi:  per block, the column sums of v over the block's rows go to cs_hi/cs_lo[blockIdx.y][col]
+//              (double-word; col_sums_final adds the row blocks up: the bias gradient, fused)
 
-template <bool AT, bool BT>
+// g *= f'(z), from the activation output y (identical to the act_backward kernel)
+__device__ __forceinline__ float act_grad(int code, float p, float y, float g) {
+    switch (code) {
+        case 1: return y <= 0.0f ? 0.0f : g;
+        case 2: return y < 0.0f ? __fmul_rn(g, p) : g;
+        case 3: return __fmul_rn(g, __fmul_rn(__fsub_rn(1.0f, y), __fadd_rn(1.0f, y)));
+        default: return g;
+    }
+}
+
+template <bool AT, bool BT, int BNW, int NT>
 __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__restrict__ A, const float *__restrict__ B, float *__restrict__ C,
                                           const float *__restrict__ bias, int accumulate, int act, float act_p, int k_chunk,
-                                          float *__restrict__ part_hi, float *__restrict__ part_lo, int va, int vb) {
+                                          float *__restrict__ part_hi, float *__restrict__ part_lo, int va, int vb,
+                                          const float *__restrict__ gy, int gact, float gact_p, float *__restrict__ cs_hi, float *__restrict__ cs_lo) {
+    static_assert(BM / TM * (BNW / TN) == NT, "thread layout must cover the tile");
+    constexpr int A_PER = BM * BK / 4 / NT;   // float4 of the A tile per thread
+    constexpr int B_PER = BNW * BK / 4 / NT;  // float4 of the B tile per thread
+    static_assert(A_PER >= 1 && B_PER >= 1, "tile too small for the thread count");
+
     // Two stages: the next tile is stored into one while the current one is read from the other
     __shared__ __align__(16) float As[2][BK][BM + PAD];
-    __shared__ __align__(16) float Bs[2][BK][BN + PAD];
+    __shared__ __align__(16) float Bs[2][BK][BNW + PAD];
 
     const int tid = threadIdx.x;
-    const int tx = tid % (BN / TN), ty = tid / (BN / TN);
-    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    const int tx = tid % (BNW / TN), ty = tid / (BNW / TN);
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BNW;
     const int k_begin = blockIdx.z * k_chunk;
     const int k_end = min(K, k_begin + k_chunk);
     const int ntiles = k_end > k_begin ? (k_end - k_begin + BK - 1) / BK : 0;
 
-    // Global -> register staging for one tile: A is BM x BK = 512 float4 (2 per thread), B is
-    // BN x BK = 256 float4 (1 per thread). Each float4 runs along the operand's contiguous
+    // Global -> register staging for one tile. Each float4 runs along the operand's contiguous
     // dimension: k for normal operands, m / n for transposed ones (va / vb: 16-byte aligned and
     // that dimension a multiple of 4; otherwise elementwise loads).
-    float4 pa[2], pb;
+    float4 pa[A_PER], pb[B_PER];
 
     auto load = [&](int k0) {
 #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            int idx = tid + i * THREADS;
+        for (int i = 0; i < A_PER; i++) {
+            int idx = tid + i * NT;
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (AT) {
                 // A stored K x M: 16 k rows x 32 groups of 4 m
@@ -116,11 +136,13 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
             }
             pa[i] = v;
         }
-        {
+#pragma unroll
+        for (int i = 0; i < B_PER; i++) {
+            int idx = tid + i * NT;
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (BT) {
-                // B stored K x N: 16 k rows x 16 groups of 4 n
-                int p = tid / (BN / 4), c = (tid % (BN / 4)) * 4;
+                // B stored K x N: 16 k rows x (BNW / 4) groups of 4 n
+                int p = idx / (BNW / 4), c = (idx % (BNW / 4)) * 4;
                 int gp = k0 + p, gc = col0 + c;
                 if (gp < k_end) {
                     const float *src = B + (size_t)gp * N + gc;
@@ -134,8 +156,8 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
                     }
                 }
             } else {
-                // B stored N x K: 64 n rows x 4 groups of 4 k
-                int c = tid / (BK / 4), q = (tid % (BK / 4)) * 4;
+                // B stored N x K: BNW n rows x 4 groups of 4 k
+                int c = idx / (BK / 4), q = (idx % (BK / 4)) * 4;
                 int gc = col0 + c, gp = k0 + q;
                 if (gc < N) {
                     const float *src = B + (size_t)gc * K + gp;
@@ -149,15 +171,15 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
                     }
                 }
             }
-            pb = v;
+            pb[i] = v;
         }
     };
 
     // Register staging -> shared memory, always laid out [k][m] / [k][n]
     auto store = [&](int s) {
 #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            int idx = tid + i * THREADS;
+        for (int i = 0; i < A_PER; i++) {
+            int idx = tid + i * NT;
             if (AT) {
                 int p = idx / (BM / 4), r = (idx % (BM / 4)) * 4;
                 *reinterpret_cast<float4 *>(&As[s][p][r]) = pa[i];
@@ -169,15 +191,19 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
                 As[s][q + 3][r] = pa[i].w;
             }
         }
-        if (BT) {
-            int p = tid / (BN / 4), c = (tid % (BN / 4)) * 4;
-            *reinterpret_cast<float4 *>(&Bs[s][p][c]) = pb;
-        } else {
-            int c = tid / (BK / 4), q = (tid % (BK / 4)) * 4;
-            Bs[s][q][c] = pb.x;
-            Bs[s][q + 1][c] = pb.y;
-            Bs[s][q + 2][c] = pb.z;
-            Bs[s][q + 3][c] = pb.w;
+#pragma unroll
+        for (int i = 0; i < B_PER; i++) {
+            int idx = tid + i * NT;
+            if (BT) {
+                int p = idx / (BNW / 4), c = (idx % (BNW / 4)) * 4;
+                *reinterpret_cast<float4 *>(&Bs[s][p][c]) = pb[i];
+            } else {
+                int c = idx / (BK / 4), q = (idx % (BK / 4)) * 4;
+                Bs[s][q][c] = pb[i].x;
+                Bs[s][q + 1][c] = pb[i].y;
+                Bs[s][q + 2][c] = pb[i].z;
+                Bs[s][q + 3][c] = pb[i].w;
+            }
         }
     };
 
@@ -235,6 +261,27 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
 #pragma unroll
         for (int j = 0; j < TN; j++) dw_add(hi[i][j], lo[i][j], acc[i][j]);
 
+    if (part_hi) {
+#pragma unroll
+        for (int i = 0; i < TM; i++) {
+            int r = row0 + ty * TM + i;
+            if (r >= M) continue;
+#pragma unroll
+            for (int j = 0; j < TN; j++) {
+                int c = col0 + tx * TN + j;
+                if (c >= N) continue;
+                size_t po = (size_t)blockIdx.z * M * N + (size_t)r * N + c;
+                part_hi[po] = hi[i][j];
+                part_lo[po] = lo[i][j];
+            }
+        }
+        return;
+    }
+
+    // Finish: bias, accumulate, activation, fused derivative; column sums of the finished values
+    float csh[TN], csl[TN];
+#pragma unroll
+    for (int j = 0; j < TN; j++) csh[j] = csl[j] = 0.0f;
 #pragma unroll
     for (int i = 0; i < TM; i++) {
         int r = row0 + ty * TM + i;
@@ -244,38 +291,65 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
             int c = col0 + tx * TN + j;
             if (c >= N) continue;
             size_t o = (size_t)r * N + c;
-            if (part_hi) {
-                size_t po = (size_t)blockIdx.z * M * N + o;
-                part_hi[po] = hi[i][j];
-                part_lo[po] = lo[i][j];
-            } else {
-                float h = hi[i][j], l = lo[i][j];
-                if (bias) dw_add(h, l, bias[c]);
-                if (accumulate) dw_add(h, l, C[o]);
-                C[o] = act_fwd(act, act_p, __fadd_rn(h, l));
-            }
+            float h = hi[i][j], l = lo[i][j];
+            if (bias) dw_add(h, l, bias[c]);
+            if (accumulate) dw_add(h, l, C[o]);
+            float v = act_fwd(act, act_p, __fadd_rn(h, l));
+            if (gy) v = act_grad(gact, gact_p, gy[o], v);
+            C[o] = v;
+            dw_add(csh[j], csl[j], v);
+        }
+    }
+    if (cs_hi) {
+        // Reduce the per-thread column sums over the BM / TM thread rows, reusing the A tile memory
+        // (free after the last barrier of the main loop)
+        constexpr int ROWS = BM / TM;
+        float *sh = &As[0][0][0];
+        float *sl = sh + ROWS * BNW;
+        static_assert(2 * ROWS * BNW <= 2 * BK * (BM + PAD), "column-sum scratch does not fit");
+#pragma unroll
+        for (int j = 0; j < TN; j++) {
+            sh[ty * BNW + tx * TN + j] = csh[j];
+            sl[ty * BNW + tx * TN + j] = csl[j];
+        }
+        __syncthreads();
+        if (tid < BNW && col0 + tid < N) {
+            float h = 0.0f, l = 0.0f;
+            for (int y = 0; y < ROWS; y++) dw_add_dw(h, l, sh[y * BNW + tid], sl[y * BNW + tid]);
+            cs_hi[(size_t)blockIdx.y * N + col0 + tid] = h;
+            cs_lo[(size_t)blockIdx.y * N + col0 + tid] = l;
         }
     }
 }
 
-#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part_hi, float *part_lo, int va, int vb
-#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part_hi, part_lo, va, vb
+#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part_hi, float *part_lo, int va, int vb, const float *gy, int gact, float gact_p, float *cs_hi, float *cs_lo
+#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part_hi, part_lo, va, vb, gy, gact, gact_p, cs_hi, cs_lo
 
-extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_nt(GEMM_ARGS) { gemm_body<false, false>(GEMM_PASS); }
-extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_nn(GEMM_ARGS) { gemm_body<false, true>(GEMM_PASS); }
-extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_tn(GEMM_ARGS) { gemm_body<true, true>(GEMM_PASS); }
-extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_tt(GEMM_ARGS) { gemm_body<true, false>(GEMM_PASS); }
+// 128 x 64 tiles, 256 threads, two blocks per SM (at most 128 registers per thread)
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_nt(GEMM_ARGS) { gemm_body<false, false, 64, 256>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_nn(GEMM_ARGS) { gemm_body<false, true, 64, 256>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_tn(GEMM_ARGS) { gemm_body<true, true, 64, 256>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_tt(GEMM_ARGS) { gemm_body<true, false, 64, 256>(GEMM_PASS); }
+// 128 x 128 tiles, 512 threads, one block per SM: each loaded tile value is reused by twice as
+// many outputs (for wide layers)
+extern "C" __global__ void __launch_bounds__(512, 1) gemm_nt_w(GEMM_ARGS) { gemm_body<false, false, 128, 512>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(512, 1) gemm_nn_w(GEMM_ARGS) { gemm_body<false, true, 128, 512>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(512, 1) gemm_tn_w(GEMM_ARGS) { gemm_body<true, true, 128, 512>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(512, 1) gemm_tt_w(GEMM_ARGS) { gemm_body<true, false, 128, 512>(GEMM_PASS); }
 
-// Sums the k-split partials of each element (in split order, deterministic) and finishes like gemm_body
+// Sums the k-split partials of each element (in split order, deterministic) and finishes like
+// gemm_body (without the fused column sums: the host runs col_sums afterwards in that case)
 extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *part_hi, const float *part_lo, float *C, const float *bias,
-                                       int accumulate, int act, float act_p) {
+                                       int accumulate, int act, float act_p, const float *gy, int gact, float gact_p) {
     size_t n = (size_t)M * N;
     for (size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x; o < n; o += (size_t)gridDim.x * blockDim.x) {
         float h = 0.0f, l = 0.0f;
         for (int z = 0; z < splits; z++) dw_add_dw(h, l, part_hi[(size_t)z * n + o], part_lo[(size_t)z * n + o]);
         if (bias) dw_add(h, l, bias[o % N]);
         if (accumulate) dw_add(h, l, C[o]);
-        C[o] = act_fwd(act, act_p, __fadd_rn(h, l));
+        float v = act_fwd(act, act_p, __fadd_rn(h, l));
+        if (gy) v = act_grad(gact, gact_p, gy[o], v);
+        C[o] = v;
     }
 }
 

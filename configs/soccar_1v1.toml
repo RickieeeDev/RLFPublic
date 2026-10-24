@@ -1,12 +1,14 @@
 # rlf training config. Run: target\release\train.exe configs\soccar_1v1.toml
 # Create a file named STOP in the checkpoint folder to save and exit cleanly.
 
-seed = 0
+seed = -1
 meshes = "collision_meshes"
 checkpoint_dir = "checkpoints/soccar_1v1"
 checkpoint_every = 20     # iterations
 resume = true             # continue from checkpoint_dir if it has a checkpoint
-tick_skip = 8             # physics ticks (120 Hz) per decision
+tick_skip = 1            # physics ticks (120 Hz) per decision
+tui = true                # live dashboard (q = save & quit, s = save now); false = plain lines
+tui_fps = 2               # dashboard redraws per second (lower = more CPU left for the sim)
 
 # Any mix of modes and team sizes (blue/orange 0-3). Modes: soccar, hoops, heatseeker, snowday, dropshot
 [[arenas]]
@@ -17,39 +19,39 @@ count = 2048              # many arenas: per-step overheads are shared by more a
 
 [episodes]
 timeout_seconds = 300.0   # truncate after this much game time
-no_touch_seconds = 30.0   # truncate when nobody touched the ball for this long
+no_touch_seconds = 10.0   # truncate when nobody touched the ball for this long
 kickoff_weight = 1.0      # how episodes start
 random_weight = 1.0
 
 [rewards]
 team_spirit = 0.0         # 0 = own reward, 1 = team average
 opp_scale = 1.0           # 1 = zero-sum (subtract the opponents' mean)
-goal = 10.0
-touch = 0.5
+goal = 100.0
+touch = 5.0
 touch_height_bonus = 0.0
-vel_to_ball = 0.05
-ball_to_goal = 0.1
-face_ball = 0.01
+vel_to_ball = 0.5
+ball_to_goal = 0.5
+face_ball = 0.05
 speed = 0.0
 save_boost = 0.0
 boost_pickup = 0.0
 demo = 0.0
-air = 0.0
+air = 0.15
 
 [ppo]
-steps_per_iter = 32       # per agent: 4096 agents x 32 = ~131k steps per iteration
+steps_per_iter = 25       # per agent: 4096 agents x 32 = ~131k steps per iteration
 epochs = 2
-minibatch_size = 32768    # 4 updates per epoch
-gamma = 0.993
+minibatch_size = 25600    # 4 updates per epoch
+gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2
 ent_coef = 0.01
-policy_lr = 5e-4
-value_lr = 5e-4
+policy_lr = 1e-4
+value_lr = 1e-4
 max_grad_norm = 0.5
 target_kl = 0.03
-policy_hidden = [512, 512]
-value_hidden = [512, 512]
+policy_hidden = [1024, 1024, 1024, 1024]
+value_hidden = [1024, 1024, 1024, 1024]
 activation = "leaky_relu"
 normalize_obs = true
 scale_rewards = true

@@ -478,6 +478,153 @@ fn bench_kernels(args: &Args) {
     println!("  total              {total_ms:.3} ms  {:.2} TFLOP/s", total_flop / total_ms / 1e9);
 }
 
+/// Replays one PPO minibatch update (policy + value) kernel by kernel and times each kind of
+/// work, with a sync after every kernel. The total without syncs is measured too.
+fn bench_learner(args: &Args) {
+    use rlf_cuda::ops::{self, GpuAdam, Layout, Scratch};
+    use rlf_cuda::{DeviceBuffer, Gpu};
+    use std::collections::BTreeMap;
+
+    let rows: usize = args.get("rows", 25600);
+    let width: usize = args.get("width", 1024);
+    let depth: usize = args.get("depth", 4);
+    let reps: usize = args.get("reps", 6);
+    let (obs, acts) = (360usize, 90usize);
+    let g = Gpu::new(0).expect("CUDA GPU");
+    let mut rng = Rng::new(1);
+    let mut s = Scratch::new(&g);
+
+    struct Net {
+        dims: Vec<usize>,
+        params: DeviceBuffer<f32>,
+        grads: DeviceBuffer<f32>,
+        adam: GpuAdam,
+        acts: Vec<DeviceBuffer<f32>>,
+        ranges: Vec<(usize, usize)>,
+    }
+    let make = |rng: &mut Rng, out: usize| {
+        let mut dims = vec![obs];
+        dims.extend(std::iter::repeat_n(width, depth));
+        dims.push(out);
+        let mut m = Mlp::new(&dims, Activation::LeakyRelu(0.01), Activation::Identity);
+        init::init_orthogonal(&mut m, 2f32.sqrt(), 0.01, rng);
+        let ranges = (0..m.num_layers()).map(|l| (m.layer_ranges(l).0.start, m.layer_ranges(l).1.start)).collect();
+        let acts = dims.iter().map(|&d| DeviceBuffer::zeros(&g, rows * d)).collect();
+        Net { params: DeviceBuffer::from_slice(&g, m.params()), grads: DeviceBuffer::zeros(&g, m.num_params()), adam: GpuAdam::new(&g, m.num_params(), 1e-4), dims, acts, ranges }
+    };
+    let mut nets = [make(&mut rng, acts), make(&mut rng, 1)];
+    let total_params: usize = nets.iter().map(|n| n.params.len()).sum();
+    println!("learner bench: {rows} rows, hidden {depth}x{width}, {:.2}M params total", total_params as f32 / 1e6);
+
+    // Rollout-sized sources for the gathers
+    let pool = rows * 4;
+    let src_obs = DeviceBuffer::from_slice(&g, &(0..pool * obs).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+    let src1 = DeviceBuffer::from_slice(&g, &(0..pool).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+    let src_act = DeviceBuffer::from_slice(&g, &(0..pool).map(|i| (i % acts) as u32).collect::<Vec<u32>>());
+    let mut order: Vec<u32> = (0..pool as u32).collect();
+    rng.shuffle(&mut order);
+    let idx = DeviceBuffer::from_slice(&g, &order[..rows]);
+    let mb_obs = DeviceBuffer::<f32>::zeros(&g, rows * obs);
+    let (mb_act, mb_logp, mb_adv, mb_ret) = (DeviceBuffer::<u32>::zeros(&g, rows), DeviceBuffer::<f32>::zeros(&g, rows), DeviceBuffer::<f32>::zeros(&g, rows), DeviceBuffer::<f32>::zeros(&g, rows));
+    let d_logits = DeviceBuffer::<f32>::zeros(&g, rows * acts);
+    let d_v = DeviceBuffer::<f32>::zeros(&g, rows);
+    let (mut delta, mut delta_prev) = (DeviceBuffer::<f32>::zeros(&g, rows * width.max(acts)), DeviceBuffer::<f32>::zeros(&g, rows * width.max(acts)));
+
+    let act = Activation::LeakyRelu(0.01);
+    let mut times: BTreeMap<&'static str, f32> = BTreeMap::new();
+    let mut run = |timed: bool, times: &mut BTreeMap<&'static str, f32>| {
+        let mut t = Instant::now();
+        let mut mark = |name: &'static str, times: &mut BTreeMap<&'static str, f32>| {
+            if timed {
+                g.sync();
+                *times.entry(name).or_insert(0.0) += t.elapsed().as_secs_f32() * 1e3;
+                t = Instant::now();
+            }
+        };
+        ops::gather_rows(&g, rows, obs, idx.ptr(), src_obs.ptr(), mb_obs.ptr());
+        for (src, dst) in [(src_act.ptr(), mb_act.ptr()), (src1.ptr(), mb_logp.ptr()), (src1.ptr(), mb_adv.ptr()), (src1.ptr(), mb_ret.ptr())] {
+            ops::gather_rows(&g, rows, 1, idx.ptr(), src, dst);
+        }
+        mark("gather", times);
+        for (k, net) in nets.iter_mut().enumerate() {
+            let n_layers = net.dims.len() - 1;
+            net.acts[0].copy_from(&mb_obs, rows * obs);
+            mark("forward (input copy)", times);
+            for l in 0..n_layers {
+                let (i, o) = (net.dims[l], net.dims[l + 1]);
+                let (w, b) = net.ranges[l];
+                let a = if l + 1 == n_layers { Activation::Identity } else { act };
+                ops::gemm(&g, &mut s, Layout::Nt, rows, o, i, net.acts[l].ptr(), net.params.at(w), net.acts[l + 1].ptr(), Some(net.params.at(b)), false, a);
+                mark("forward gemm", times);
+            }
+            let out = net.acts[n_layers].ptr();
+            if k == 0 {
+                ops::ppo_policy_loss(&g, &mut s, rows, acts, out, mb_act.ptr(), mb_logp.ptr(), mb_adv.ptr(), 0.2, 0.01, d_logits.ptr());
+                delta.copy_from(&d_logits, rows * acts);
+            } else {
+                ops::ppo_value_loss(&g, &mut s, rows, out, mb_ret.ptr(), d_v.ptr());
+                delta.copy_from(&d_v, rows);
+            }
+            mark("loss (+ stats download)", times);
+            // Same structure as GpuMlp::backward: hidden-layer derivative and bias gradient fused
+            // into the dX GEMM of the layer above
+            let mut db_done = false;
+            for l in (0..n_layers).rev() {
+                let (i, o) = (net.dims[l], net.dims[l + 1]);
+                let (w, b) = net.ranges[l];
+                if l + 1 == n_layers {
+                    ops::act_backward(&g, rows * o, Activation::Identity, net.acts[l + 1].ptr(), delta.ptr());
+                    mark("act backward (output)", times);
+                }
+                ops::gemm(&g, &mut s, Layout::Tn, o, i, rows, delta.ptr(), net.acts[l].ptr(), net.grads.at(w), None, false, Activation::Identity);
+                mark("dW gemm (Tn)", times);
+                if !db_done {
+                    ops::col_sums(&g, &mut s, rows, o, delta.ptr(), net.grads.at(b), false);
+                    mark("db col sums (output)", times);
+                }
+                db_done = false;
+                if l > 0 {
+                    let ep = ops::Epilogue { grad_of: Some((net.acts[l].ptr(), act)), col_sums: Some((net.grads.at(net.ranges[l - 1].1), false)) };
+                    ops::gemm_ex(&g, &mut s, Layout::Nn, rows, i, o, delta.ptr(), net.params.at(w), delta_prev.ptr(), None, false, Activation::Identity, ep);
+                    std::mem::swap(&mut delta, &mut delta_prev);
+                    mark("dX gemm + fused act/db", times);
+                    db_done = true;
+                }
+            }
+            let n = net.grads.len();
+            let norm = ops::norm(&g, &mut s, n, net.grads.ptr());
+            mark("grad norm (+ download)", times);
+            if norm > 0.5 {
+                ops::scale(&g, n, 0.5 / norm, net.grads.ptr());
+            }
+            net.adam.step(&g, &mut net.params, &net.grads);
+            mark("clip + adam", times);
+        }
+        g.sync();
+    };
+
+    run(false, &mut times);
+    times.clear();
+    let t0 = Instant::now();
+    for _ in 0..reps {
+        run(false, &mut times);
+    }
+    let untimed = t0.elapsed().as_secs_f32() * 1e3 / reps as f32;
+    for _ in 0..reps {
+        run(true, &mut times);
+    }
+    let timed_total: f32 = times.values().sum::<f32>() / reps as f32;
+    println!("  one minibatch: {untimed:.2} ms (no syncs)   {timed_total:.2} ms (sync after every kernel)");
+    let mut v: Vec<_> = times.into_iter().collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    for (name, ms) in v {
+        let ms = ms / reps as f32;
+        println!("  {name:<24} {ms:>8.2} ms  {:>5.1}%", 100.0 * ms / timed_total);
+    }
+    let flop = 6.0 * total_params as f32 * rows as f32;
+    println!("  matmul work {:.2} TFLOP -> {:.1} TFLOP/s effective over the whole minibatch", flop / 1e12, flop / untimed / 1e9);
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
@@ -495,6 +642,7 @@ fn main() {
         "gpu" => bench_gpu(&args),
         "contention" => bench_contention(&args),
         "kernels" => bench_kernels(&args),
+        "learner" => bench_learner(&args),
         _ => {
             eprintln!("unknown command {cmd}");
             std::process::exit(2);

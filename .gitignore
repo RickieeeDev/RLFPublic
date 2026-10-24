@@ -1,4 +1,28 @@
-/target
-/collision_meshes
-/checkpoints
+# Rust build outputs
+/target/
+
+# Generated simulator assets and training checkpoints
+/collision_meshes/
+/checkpoints/
+
+# Training/runtime files
+/STOP
 *.log
+
+# Local helper scripts
+*.bat
+*.cmd
+*.ps1
+*.sh
+
+# Local environment and editor files
+.env
+.env.*
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Operating system files
+.DS_Store
+Thumbs.db

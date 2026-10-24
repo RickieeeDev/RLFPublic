@@ -5,6 +5,8 @@
 //! Saves a checkpoint every `checkpoint_every` iterations (and on exit via a STOP file in the
 //! checkpoint folder), and appends one row per iteration to metrics.csv there.
 
+mod tui;
+
 use rlf_cuda::Gpu;
 use rlf_env::reward::*;
 use rlf_env::*;
@@ -32,6 +34,12 @@ struct Config {
     tick_skip: u32,
     #[serde(default)]
     threads: usize,
+    /// Live full-screen dashboard (falls back to plain lines when output is not a terminal)
+    #[serde(default = "yes")]
+    tui: bool,
+    /// Dashboard redraws per second (each one costs the terminal some CPU)
+    #[serde(default = "default_tui_fps")]
+    tui_fps: f32,
     arenas: Vec<ArenaGroup>,
     #[serde(default)]
     episodes: Episodes,
@@ -39,6 +47,10 @@ struct Config {
     rewards: Rewards,
     #[serde(default)]
     ppo: Ppo,
+}
+
+fn default_tui_fps() -> f32 {
+    2.0
 }
 
 fn random_seed_marker() -> i64 {
@@ -415,30 +427,71 @@ fn main() {
         seed,
     };
     let gpu = Gpu::new(0).unwrap_or_else(|e| fail(format!("CUDA GPU required: {e}")));
-    println!("rlf training ({path})");
-    println!("  gpu       {}", gpu.name);
-    println!("  seed      {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)");
-    println!("  arenas    {} ({} agents), obs {}, {} actions, tick skip {}", pool.num_envs(), pool.num_agents(), pool.obs_dim(), pool.num_actions(), cfg.tick_skip);
+    let (n_envs, n_agents, obs_dim, n_actions) = (pool.num_envs(), pool.num_agents(), pool.obs_dim(), pool.num_actions());
     let mut trainer = Trainer::new(pool, ppo, &gpu);
-
     let ckpt = PathBuf::from(&cfg.checkpoint_dir);
+    let mut startup = Vec::new();
     if cfg.resume && ckpt.join("state.bin").exists() {
         trainer.load(&ckpt).unwrap_or_else(|e| fail(format!("resuming from {}: {e}", ckpt.display())));
-        println!("  resumed   {} at iteration {} ({} steps)", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32));
+        startup.push(format!("resumed {} at iteration {} ({} steps)", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32)));
+    } else {
+        startup.push(format!("new run, checkpoints go to {}", ckpt.display()));
     }
     std::fs::create_dir_all(&ckpt).unwrap_or_else(|e| fail(e));
     let stop = ckpt.join("STOP");
     let csv = ckpt.join("metrics.csv");
-    println!("  networks  policy {:?}, value {:?}", trainer.learner.policy.mlp.dims(), trainer.learner.value.mlp.dims());
-    println!(
-        "  rollout   {} steps per iteration, {} epochs, overlap {}",
-        si((trainer.cfg.steps_per_iter * trainer.collector.env.num_agents()) as f32),
-        trainer.cfg.epochs,
-        if trainer.cfg.overlap { "on" } else { "off" }
-    );
-    println!("  output    {} (create a file named STOP there to save and exit)", ckpt.display());
-    println!("  columns   ep len = mean episode length (game time), goals = blue-orange, blue = blue team mean return,");
-    println!("            kl / clip = policy change per update, v loss / expl = value loss and explained variance");
+    let steps_per_iter = trainer.cfg.steps_per_iter * n_agents;
+    startup.push(format!("seed {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)"));
+
+    let use_tui = cfg.tui && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let controls = Arc::new(tui::Controls::default());
+    let ui = if use_tui {
+        let mut groups: Vec<String> = Vec::new();
+        for g in &cfg.arenas {
+            groups.push(format!("{}x {} {}v{}", g.count, g.mode, g.blue, g.orange));
+        }
+        let info = tui::RunInfo {
+            config: path.clone(),
+            gpu: gpu.name.clone(),
+            arenas: groups.join(" + "),
+            agents: n_agents,
+            policy: format!("{:?}", trainer.learner.policy.mlp.dims()),
+            value: format!("{:?}", trainer.learner.value.mlp.dims()),
+            steps_per_iter,
+            epochs: trainer.cfg.epochs,
+            overlap: trainer.cfg.overlap,
+            seed: format!("{seed} ({seed_kind})"),
+            checkpoint: ckpt.display().to_string(),
+            tick_skip: cfg.tick_skip,
+        };
+        match tui::Tui::start(info, controls.clone(), cfg.tui_fps) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("could not start the dashboard ({e}), using plain output");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ui) = &ui {
+        for l in startup {
+            ui.log(l);
+        }
+    } else {
+        println!("rlf training ({path})");
+        println!("  gpu       {}", gpu.name);
+        println!("  arenas    {n_envs} ({n_agents} agents), obs {obs_dim}, {n_actions} actions, tick skip {}", cfg.tick_skip);
+        println!("  networks  policy {:?}, value {:?}", trainer.learner.policy.mlp.dims(), trainer.learner.value.mlp.dims());
+        println!("  rollout   {} steps per iteration, {} epochs, overlap {}", si(steps_per_iter as f32), trainer.cfg.epochs, if trainer.cfg.overlap { "on" } else { "off" });
+        for l in &startup {
+            println!("  {l}");
+        }
+        println!("  output    {} (create a file named STOP there to save and exit)", ckpt.display());
+        println!("  columns   ep len = mean episode length (game time), goals = blue-orange, blue = blue team mean return,");
+        println!("            kl / clip = policy change per update, v loss / expl = value loss and explained variance");
+    }
 
     let started = std::time::Instant::now();
     let mut window: Vec<IterStats> = Vec::new();
@@ -446,28 +499,43 @@ fn main() {
     loop {
         let s = trainer.iterate();
         append_csv(&csv, &s);
-        let stopping = stop.exists();
+        let stopping = stop.exists() || controls.stop.load(std::sync::atomic::Ordering::Relaxed);
+        let save_now = controls.save_now.swap(false, std::sync::atomic::Ordering::Relaxed);
         let mut saved = false;
-        if s.iteration % cfg.checkpoint_every == 0 || stopping {
+        if s.iteration % cfg.checkpoint_every == 0 || stopping || save_now {
             match trainer.save(&ckpt) {
                 Ok(()) => saved = true,
-                Err(e) => eprintln!("  checkpoint FAILED: {e}"),
+                Err(e) => match &ui {
+                    Some(ui) => ui.log(format!("checkpoint FAILED: {e}")),
+                    None => eprintln!("  checkpoint FAILED: {e}"),
+                },
             }
         }
-        if rows % HEADER_EVERY == 0 {
-            println!("{}", table_header());
-        }
-        println!("{}", table_row(&s, cfg.tick_skip, saved));
-        rows += 1;
-        window.push(s);
-        if window.len() as u64 >= SUMMARY_EVERY {
-            println!("{}", summary(&window, started.elapsed().as_secs_f32(), trainer.total_steps));
-            window.clear();
+        match &ui {
+            Some(ui) => {
+                let _ = ui.tx.send(tui::Msg::Iter(Box::new(s), saved));
+            }
+            None => {
+                if rows % HEADER_EVERY == 0 {
+                    println!("{}", table_header());
+                }
+                println!("{}", table_row(&s, cfg.tick_skip, saved));
+                rows += 1;
+                window.push(s);
+                if window.len() as u64 >= SUMMARY_EVERY {
+                    println!("{}", summary(&window, started.elapsed().as_secs_f32(), trainer.total_steps));
+                    window.clear();
+                }
+            }
         }
         if stopping {
             let _ = std::fs::remove_file(&stop);
-            println!("\nSTOP file found: saved to {} and exiting", ckpt.display());
+            if let Some(ui) = ui {
+                ui.finish();
+            }
+            println!("saved to {} at iteration {} ({} steps), exiting", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32));
             break;
         }
     }
 }
+

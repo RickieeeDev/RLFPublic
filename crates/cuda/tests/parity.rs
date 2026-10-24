@@ -233,3 +233,59 @@ fn short_lived_threads_release_their_streams() {
     let b = DeviceBuffer::from_slice(&g, &data);
     assert_eq!(b.to_vec(), data);
 }
+
+/// Both tile widths (forced), all layouts, edge sizes, against the f64 reference
+#[test]
+fn gemm_narrow_and_wide_tiles_match_f64_reference() {
+    let Some(g) = gpu() else { return };
+    let mut s = Scratch::new(&g);
+    let mut rng = Rng::new(21);
+    // Env vars are process-wide: this test sets them for itself only, and resets them
+    for wide in ["0", "1"] {
+        unsafe { std::env::set_var("RLF_GEMM_WIDE", wide) };
+        for layout in [Layout::Nt, Layout::Nn, Layout::Tn, Layout::Tt] {
+            for &(m, n, k) in &[(1, 1, 1), (129, 127, 33), (128, 128, 16), (200, 260, 300), (64, 130, 9000), (300, 90, 513)] {
+                check_gemm(&g, &mut s, layout, m, n, k, true, false, &mut rng);
+            }
+        }
+    }
+    unsafe { std::env::remove_var("RLF_GEMM_WIDE") };
+}
+
+/// The fused derivative is bit-identical to act_backward after a plain GEMM; the fused column
+/// sums match exact f64 sums. Covers both widths and the k-split path.
+#[test]
+fn gemm_fused_epilogue_matches_separate_passes() {
+    let Some(g) = gpu() else { return };
+    let mut s = Scratch::new(&g);
+    let mut rng = Rng::new(22);
+    for act in [Activation::Relu, Activation::LeakyRelu(0.01), Activation::Tanh] {
+        // (m, n, k): wide + narrow, and a shape that takes the k-split path (few blocks, long k)
+        for &(m, n, k) in &[(3000, 512, 300), (777, 90, 512), (64, 64, 20000)] {
+            let a = rand_vec(&mut rng, m * k, 1.0);
+            let b = rand_vec(&mut rng, k * n, 1.0);
+            // y as an activation output: for relu/leaky the sign matters, for tanh |y| < 1
+            let y: Vec<f32> = (0..m * n).map(|_| rng.range_f32(-0.99, 0.99)).collect();
+            let (da, db, dy) = (DeviceBuffer::from_slice(&g, &a), DeviceBuffer::from_slice(&g, &b), DeviceBuffer::from_slice(&g, &y));
+
+            let plain = DeviceBuffer::<f32>::zeros(&g, m * n);
+            ops::gemm(&g, &mut s, Layout::Nn, m, n, k, da.ptr(), db.ptr(), plain.ptr(), None, false, Activation::Identity);
+            ops::act_backward(&g, m * n, act, dy.ptr(), plain.ptr());
+            let want = plain.to_vec();
+
+            let fused = DeviceBuffer::<f32>::zeros(&g, m * n);
+            let sums = DeviceBuffer::<f32>::zeros(&g, n);
+            let ep = ops::Epilogue { grad_of: Some((dy.ptr(), act)), col_sums: Some((sums.ptr(), false)) };
+            ops::gemm_ex(&g, &mut s, Layout::Nn, m, n, k, da.ptr(), db.ptr(), fused.ptr(), None, false, Activation::Identity, ep);
+            let got = fused.to_vec();
+            let diff = got.iter().zip(&want).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            assert_eq!(diff, 0, "{act:?} {m}x{n}x{k}: fused derivative differs in {diff} values");
+
+            let sums = sums.to_vec();
+            for c in 0..n {
+                let (exact, scale): (f64, f64) = (0..m).map(|r| want[r * n + c] as f64).fold((0.0, 0.0), |(s, a), v| (s + v, a + v.abs()));
+                assert!((sums[c] as f64 - exact).abs() <= 4.0 * f32::EPSILON as f64 * scale.max(1e-30), "{act:?} {m}x{n}x{k} col {c}: {} vs {exact}", sums[c]);
+            }
+        }
+    }
+}
