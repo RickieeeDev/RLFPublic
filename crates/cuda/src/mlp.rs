@@ -1,0 +1,141 @@
+//! `rlf_nn::Mlp` on the GPU: same parameter layout, same math, device-resident buffers.
+
+use crate::driver::{DeviceBuffer, Gpu};
+use crate::ops::{self, Layout, Scratch};
+use rlf_nn::{Activation, Mlp};
+use std::sync::Arc;
+
+pub struct GpuMlp {
+    gpu: Arc<Gpu>,
+    dims: Vec<usize>,
+    pub hidden_act: Activation,
+    pub output_act: Activation,
+    /// Flat parameters, laid out like `Mlp::params` (per layer: W (out × in), then b)
+    pub params: DeviceBuffer<f32>,
+    ranges: Vec<(usize, usize)>,
+    batch: usize,
+    /// acts[0] is the input, acts[l + 1] the output of layer l
+    acts: Vec<DeviceBuffer<f32>>,
+    delta: DeviceBuffer<f32>,
+    delta_prev: DeviceBuffer<f32>,
+    scratch: Scratch,
+}
+
+impl GpuMlp {
+    pub fn from_cpu(gpu: &Arc<Gpu>, mlp: &Mlp) -> Self {
+        let ranges = (0..mlp.num_layers()).map(|l| (mlp.layer_ranges(l).0.start, mlp.layer_ranges(l).1.start)).collect();
+        Self {
+            gpu: gpu.clone(),
+            dims: mlp.dims().to_vec(),
+            hidden_act: mlp.hidden_act,
+            output_act: mlp.output_act,
+            params: DeviceBuffer::from_slice(gpu, mlp.params()),
+            ranges,
+            batch: 0,
+            acts: Vec::new(),
+            delta: DeviceBuffer::zeros(gpu, 0),
+            delta_prev: DeviceBuffer::zeros(gpu, 0),
+            scratch: Scratch::new(gpu),
+        }
+    }
+
+    /// Copies the GPU parameters back into a CPU network of the same shape
+    pub fn download_into(&self, mlp: &mut Mlp) {
+        assert_eq!(mlp.dims(), &self.dims[..]);
+        self.params.download(mlp.params_mut());
+    }
+
+    pub fn upload_from(&mut self, mlp: &Mlp) {
+        assert_eq!(mlp.dims(), &self.dims[..]);
+        self.params.upload(mlp.params());
+    }
+
+    pub fn gpu(&self) -> &Arc<Gpu> {
+        &self.gpu
+    }
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+    pub fn num_params(&self) -> usize {
+        self.params.len()
+    }
+    pub fn in_dim(&self) -> usize {
+        self.dims[0]
+    }
+    pub fn out_dim(&self) -> usize {
+        *self.dims.last().unwrap()
+    }
+    fn num_layers(&self) -> usize {
+        self.dims.len() - 1
+    }
+    fn act(&self, l: usize) -> Activation {
+        if l + 1 == self.num_layers() { self.output_act } else { self.hidden_act }
+    }
+
+    /// Runs `batch` rows of `input` (device, batch × in_dim). Returns the output (batch × out_dim,
+    /// the buffer may be longer). Activations stay on the GPU for `backward`.
+    pub fn forward(&mut self, input: &DeviceBuffer<f32>, batch: usize) -> &DeviceBuffer<f32> {
+        assert!(input.len() >= batch * self.in_dim(), "input shape");
+        self.forward_from(input.ptr(), batch)
+    }
+
+    /// `forward` with the input at a device address, e.g. a slice of a larger buffer
+    /// (`DeviceBuffer::at`). The address must hold batch × in_dim values.
+    pub fn forward_from(&mut self, input: crate::DevPtr, batch: usize) -> &DeviceBuffer<f32> {
+        let n = self.num_layers();
+        self.batch = batch;
+        while self.acts.len() < n + 1 {
+            self.acts.push(DeviceBuffer::zeros(&self.gpu, 0));
+        }
+        for l in 0..=n {
+            self.acts[l].ensure(batch * self.dims[l]);
+        }
+        let in_len = batch * self.in_dim();
+        self.acts[0].copy_from_ptr(input, in_len);
+        for l in 0..n {
+            let (i, o) = (self.dims[l], self.dims[l + 1]);
+            let (w, b) = self.ranges[l];
+            let (x, y) = (self.acts[l].ptr(), self.acts[l + 1].ptr());
+            let act = self.act(l);
+            ops::gemm(&self.gpu, &mut self.scratch, Layout::Nt, batch, o, i, x, self.params.at(w), y, Some(self.params.at(b)), false, act);
+        }
+        &self.acts[n]
+    }
+
+    /// Host-side convenience: uploads `input`, runs forward, downloads into `out`
+    pub fn forward_host(&mut self, input: &[f32], batch: usize, out: &mut [f32]) {
+        let mut x = DeviceBuffer::zeros(&self.gpu, input.len());
+        x.upload(input);
+        let out_dim = self.out_dim();
+        let o = self.forward(&x, batch);
+        o.download(&mut out[..batch * out_dim]);
+    }
+
+    /// Backpropagates `d_out` (device, batch × out_dim) through the last `forward`, writing (or
+    /// adding, if `accumulate`) dLoss/dParams into `grads` (device, same layout as `params`)
+    pub fn backward(&mut self, d_out: &DeviceBuffer<f32>, grads: &mut DeviceBuffer<f32>, accumulate: bool) {
+        let n = self.num_layers();
+        let batch = self.batch;
+        assert_eq!(self.acts.len(), n + 1, "backward called before forward");
+        assert_eq!(grads.len(), self.params.len());
+        let max_dim = *self.dims.iter().max().unwrap();
+        self.delta.ensure(batch * max_dim);
+        self.delta_prev.ensure(batch * max_dim);
+        self.delta.copy_from(d_out, batch * self.out_dim());
+
+        for l in (0..n).rev() {
+            let (i, o) = (self.dims[l], self.dims[l + 1]);
+            let (w, b) = self.ranges[l];
+            let act = self.act(l);
+            ops::act_backward(&self.gpu, batch * o, act, self.acts[l + 1].ptr(), self.delta.ptr());
+            // dW (o × i) = dZᵀ · X, with dZ stored (batch × o) and X (batch × i)
+            ops::gemm(&self.gpu, &mut self.scratch, Layout::Tn, o, i, batch, self.delta.ptr(), self.acts[l].ptr(), grads.at(w), None, accumulate, Activation::Identity);
+            ops::col_sums(&self.gpu, &mut self.scratch, batch, o, self.delta.ptr(), grads.at(b), accumulate);
+            if l > 0 {
+                // dX (batch × i) = dZ (batch × o) · W (o × i)
+                ops::gemm(&self.gpu, &mut self.scratch, Layout::Nn, batch, i, o, self.delta.ptr(), self.params.at(w), self.delta_prev.ptr(), None, false, Activation::Identity);
+                std::mem::swap(&mut self.delta, &mut self.delta_prev);
+            }
+        }
+    }
+}

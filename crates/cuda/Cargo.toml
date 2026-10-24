@@ -1,0 +1,9 @@
+[package]
+name = "rlf-cuda"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+rlf-common.workspace = true
+rlf-nn.workspace = true

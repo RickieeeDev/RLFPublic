@@ -38,11 +38,18 @@ impl RunningStats {
 
     /// Adds a row-major batch of `rows` samples of `dim` features.
     pub fn update(&mut self, data: &[f32], rows: usize) {
-        let dim = self.dim();
-        assert_eq!(data.len(), rows * dim);
         if rows == 0 {
             return;
         }
+        let (mean, m2) = Self::batch_moments(data, rows, self.dim());
+        self.merge(rows as u64, &mean, &m2);
+    }
+
+    /// Per-feature double-word mean and M2 of a row-major batch, for `merge`. Lets callers compute
+    /// moments of row chunks in parallel and merge them (the merge is exact).
+    pub fn batch_moments(data: &[f32], rows: usize, dim: usize) -> (Vec<CompSum>, Vec<f32>) {
+        assert_eq!(data.len(), rows * dim);
+        assert!(rows > 0);
         // Two-pass batch moments with double-word sums, then merge
         let n = rows as f32;
         let mut b_mean = vec![CompSum::default(); dim];
@@ -67,7 +74,35 @@ impl RunningStats {
             }
         }
         let b_m2: Vec<f32> = b_m2.iter().map(|s| s.value()).collect();
-        self.merge(rows as u64, &b_mean, &b_m2);
+        (b_mean, b_m2)
+    }
+
+    /// Little-endian: u64 count, u32 dim, then per feature mean (sum, comp) and M2 (sum, comp)
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.dim() * 16);
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(&(self.dim() as u32).to_le_bytes());
+        for (m, s) in self.mean.iter().zip(&self.m2) {
+            for v in [m.sum, m.comp, s.sum, s.comp] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Parses `to_bytes` output; returns the stats and the number of bytes used
+    pub fn from_bytes(b: &[u8]) -> Option<(Self, usize)> {
+        let count = u64::from_le_bytes(b.get(0..8)?.try_into().ok()?);
+        let dim = u32::from_le_bytes(b.get(8..12)?.try_into().ok()?) as usize;
+        let body = b.get(12..12 + dim * 16)?;
+        let f = |i: usize| f32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut s = Self::new(dim);
+        s.count = count;
+        for i in 0..dim {
+            s.mean[i] = CompSum { sum: f(i * 4), comp: f(i * 4 + 1) };
+            s.m2[i] = CompSum { sum: f(i * 4 + 2), comp: f(i * 4 + 3) };
+        }
+        Some((s, 12 + dim * 16))
     }
 
     /// Merges the moments of another sample set (n_b samples, per-feature double-word mean and M2)
@@ -96,6 +131,20 @@ impl RunningStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serialization_roundtrip() {
+        let mut rs = RunningStats::new(4);
+        rs.update(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0], 2);
+        let bytes = rs.to_bytes();
+        let (back, used) = RunningStats::from_bytes(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(back.count, 2);
+        for i in 0..4 {
+            assert_eq!(back.mean(i).to_bits(), rs.mean(i).to_bits());
+            assert_eq!(back.var(i).to_bits(), rs.var(i).to_bits());
+        }
+    }
 
     #[test]
     fn matches_direct_computation() {

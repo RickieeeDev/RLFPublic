@@ -1,0 +1,299 @@
+//! Launch wrappers for the kernels in kernels/nn.cu.
+
+use crate::driver::{Arg, DevPtr, DeviceBuffer, Gpu};
+use rlf_common::CompSum;
+use rlf_nn::Activation;
+use std::sync::Arc;
+
+const BM: usize = 128;
+const BN: usize = 64;
+const THREADS: u32 = 256;
+/// k-split chunks are multiples of the kernels' flush length, so splitting never changes where
+/// the f32 partial sums are folded into the double word within a chunk
+const KC: usize = 128;
+/// Longest k range one GEMM block covers when the k-split path is taken
+const MAX_K_PER_BLOCK: usize = 1024;
+/// Rows per chunk of the column-sum reduction
+const COL_CHUNK: usize = 256;
+
+/// Operand layouts of `gemm`: C (m × n) = A' (m × k) · B' (k × n)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// A is (m × k), B is (n × k): C = A · Bᵀ (forward pass, X · Wᵀ)
+    Nt,
+    /// A is (m × k), B is (k × n): C = A · B (input gradient, dZ · W)
+    Nn,
+    /// A is (k × m), B is (k × n): C = Aᵀ · B (weight gradient, dZᵀ · X)
+    Tn,
+    /// A is (k × m), B is (n × k): C = Aᵀ · Bᵀ
+    Tt,
+}
+
+fn act_code(a: Activation) -> (i32, f32) {
+    match a {
+        Activation::Identity => (0, 0.0),
+        Activation::Relu => (1, 0.0),
+        Activation::LeakyRelu(s) => (2, s),
+        Activation::Tanh => (3, 0.0),
+    }
+}
+
+fn grid_1d(gpu: &Gpu, n: usize) -> (u32, u32, u32) {
+    let blocks = n.div_ceil(THREADS as usize).clamp(1, (gpu.sm_count as usize) * 32);
+    (blocks as u32, 1, 1)
+}
+
+/// Reusable device memory for split-k partial sums and reductions
+pub struct Scratch {
+    hi: DeviceBuffer<f32>,
+    lo: DeviceBuffer<f32>,
+}
+
+impl Scratch {
+    pub fn new(gpu: &Arc<Gpu>) -> Self {
+        Self { hi: DeviceBuffer::zeros(gpu, 0), lo: DeviceBuffer::zeros(gpu, 0) }
+    }
+
+    fn ensure(&mut self, len: usize) {
+        self.hi.ensure(len);
+        self.lo.ensure(len);
+    }
+}
+
+/// Number of k-splits for an (m × n) output with inner length k
+fn splits_for(gpu: &Gpu, m: usize, n: usize, k: usize) -> usize {
+    let blocks = m.div_ceil(BM) * n.div_ceil(BN);
+    let target = 8 * gpu.sm_count as usize;
+    if blocks >= target || k < 4 * KC {
+        return 1;
+    }
+    // Also bound each block's share of k, so no block runs long: kernels from other streams
+    // (e.g. latency-sensitive inference) can only start when running blocks finish
+    let for_occupancy = target.div_ceil(blocks);
+    let for_latency = k.div_ceil(MAX_K_PER_BLOCK);
+    for_occupancy.max(for_latency).min(k / (2 * KC)).max(1)
+}
+
+/// C = A' · B' (see `Layout`), then + bias (length n), + old C if `accumulate`, then `act`.
+/// All arguments are device addresses of f32 data.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k: usize, a: DevPtr, b: DevPtr, c: DevPtr, bias: Option<DevPtr>, accumulate: bool, act: Activation) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if m * n * k > 1 << 26 && crate::driver::fine_grained_submission() {
+        gpu.sync();
+    }
+    assert!(m * n < i32::MAX as usize && m * k < i32::MAX as usize && n * k < i32::MAX as usize, "gemm too large for 32-bit indexing");
+    let (code, p) = act_code(act);
+    let splits = splits_for(gpu, m, n, k);
+    let k_chunk = if splits == 1 { k.max(1) } else { k.div_ceil(splits).div_ceil(KC) * KC };
+    let splits = k.div_ceil(k_chunk).max(1);
+    let f = match layout {
+        Layout::Nt => gpu.k.gemm_nt,
+        Layout::Nn => gpu.k.gemm_nn,
+        Layout::Tn => gpu.k.gemm_tn,
+        Layout::Tt => gpu.k.gemm_tt,
+    };
+    let grid = (n.div_ceil(BN) as u32, m.div_ceil(BM) as u32, splits as u32);
+    let bias = bias.unwrap_or(0);
+    // float4 loads along each operand's contiguous dimension need 16-byte alignment and that
+    // dimension a multiple of 4
+    let (a_contig, b_contig) = match layout {
+        Layout::Nt => (k, k),
+        Layout::Nn => (k, n),
+        Layout::Tn => (m, n),
+        Layout::Tt => (m, k),
+    };
+    let va = (a % 16 == 0 && a_contig % 4 == 0) as i32;
+    let vb = (b % 16 == 0 && b_contig % 4 == 0) as i32;
+    if splits == 1 {
+        gpu.launch(f, grid, THREADS, &[
+            Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(bias),
+            Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::I(k_chunk as i32), Arg::P(0), Arg::P(0), Arg::I(va), Arg::I(vb),
+        ]);
+    } else {
+        s.ensure(splits * m * n);
+        let (ph, pl) = (s.hi.ptr(), s.lo.ptr());
+        gpu.launch(f, grid, THREADS, &[
+            Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(0),
+            Arg::I(0), Arg::I(0), Arg::F(0.0), Arg::I(k_chunk as i32), Arg::P(ph), Arg::P(pl), Arg::I(va), Arg::I(vb),
+        ]);
+        gpu.launch(gpu.k.gemm_reduce, grid_1d(gpu, m * n), THREADS, &[
+            Arg::I(m as i32), Arg::I(n as i32), Arg::I(splits as i32), Arg::P(ph), Arg::P(pl), Arg::P(c), Arg::P(bias),
+            Arg::I(accumulate as i32), Arg::I(code), Arg::F(p),
+        ]);
+    }
+}
+
+/// out[c] (+)= Σ_r x[r * cols + c]
+pub fn col_sums(gpu: &Gpu, s: &mut Scratch, rows: usize, cols: usize, x: DevPtr, out: DevPtr, accumulate: bool) {
+    if cols == 0 {
+        return;
+    }
+    let chunks = rows.div_ceil(COL_CHUNK).max(1);
+    s.ensure(chunks * cols);
+    let (ph, pl) = (s.hi.ptr(), s.lo.ptr());
+    let gx = cols.div_ceil(THREADS as usize) as u32;
+    gpu.launch(gpu.k.col_sums_partial, (gx, chunks as u32, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(cols as i32), Arg::I(COL_CHUNK as i32), Arg::P(x), Arg::P(ph), Arg::P(pl),
+    ]);
+    gpu.launch(gpu.k.col_sums_final, (gx, 1, 1), THREADS, &[
+        Arg::I(cols as i32), Arg::I(chunks as i32), Arg::P(ph), Arg::P(pl), Arg::P(out), Arg::I(accumulate as i32),
+    ]);
+}
+
+/// grad *= act'(z), from the activation output y
+pub fn act_backward(gpu: &Gpu, n: usize, act: Activation, y: DevPtr, grad: DevPtr) {
+    if act == Activation::Identity || n == 0 {
+        return;
+    }
+    let (code, p) = act_code(act);
+    gpu.launch(gpu.k.act_backward, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::I(code), Arg::F(p), Arg::P(y), Arg::P(grad)]);
+}
+
+/// L2 norm of n values (double-word block sums, combined on the host in a fixed order)
+pub fn norm(gpu: &Gpu, s: &mut Scratch, n: usize, x: DevPtr) -> f32 {
+    let blocks = grid_1d(gpu, n).0.min(1024) as usize;
+    s.ensure(blocks);
+    gpu.launch(gpu.k.sumsq_partial, (blocks as u32, 1, 1), THREADS, &[Arg::I(n as i32), Arg::P(x), Arg::P(s.hi.ptr()), Arg::P(s.lo.ptr())]);
+    let (mut hi, mut lo) = (vec![0.0f32; blocks], vec![0.0f32; blocks]);
+    s.hi.download(&mut hi);
+    s.lo.download(&mut lo);
+    let mut total = CompSum::default();
+    for (h, l) in hi.into_iter().zip(lo) {
+        total.add_comp(CompSum { sum: h, comp: l });
+    }
+    total.value().sqrt()
+}
+
+pub fn scale(gpu: &Gpu, n: usize, factor: f32, x: DevPtr) {
+    gpu.launch(gpu.k.scale, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::F(factor), Arg::P(x)]);
+}
+
+/// Adam optimizer state on the GPU; same update as `rlf_nn::Adam`, bit for bit
+pub struct GpuAdam {
+    pub lr: f32,
+    pub beta1: f32,
+    pub beta2: f32,
+    pub eps: f32,
+    m: DeviceBuffer<f32>,
+    v: DeviceBuffer<f32>,
+    t: u64,
+}
+
+impl GpuAdam {
+    pub fn new(gpu: &Arc<Gpu>, num_params: usize, lr: f32) -> Self {
+        Self { lr, beta1: 0.9, beta2: 0.999, eps: 1e-8, m: DeviceBuffer::zeros(gpu, num_params), v: DeviceBuffer::zeros(gpu, num_params), t: 0 }
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.t
+    }
+
+    /// (first moments, second moments, step count), for checkpoints
+    pub fn state(&self) -> (Vec<f32>, Vec<f32>, u64) {
+        (self.m.to_vec(), self.v.to_vec(), self.t)
+    }
+
+    pub fn set_state(&mut self, m: &[f32], v: &[f32], t: u64) {
+        assert!(m.len() == self.m.len() && v.len() == self.v.len(), "optimizer state size mismatch");
+        self.m.upload(m);
+        self.v.upload(v);
+        self.t = t;
+    }
+
+    pub fn step(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>) {
+        let n = self.m.len();
+        assert_eq!(params.len(), n);
+        assert_eq!(grads.len(), n);
+        self.t += 1;
+        // Scalars computed exactly like rlf_nn::Adam::step, on the host
+        let t = self.t.min(i32::MAX as u64) as i32;
+        let bc1 = 1.0 - self.beta1.powi(t);
+        let bc2_sqrt = (1.0 - self.beta2.powi(t)).sqrt();
+        let step_size = self.lr / bc1;
+        gpu.launch(gpu.k.adam_step, grid_1d(gpu, n), THREADS, &[
+            Arg::I(n as i32), Arg::P(params.ptr()), Arg::P(grads.ptr()), Arg::P(self.m.ptr()), Arg::P(self.v.ptr()),
+            Arg::F(self.beta1), Arg::F(self.beta2), Arg::F(self.eps), Arg::F(step_size), Arg::F(bc2_sqrt),
+        ]);
+    }
+}
+
+/// dst row r = src row idx[r], for `rows` rows of `dim` 32-bit values (bit-exact copy)
+pub fn gather_rows(gpu: &Gpu, rows: usize, dim: usize, idx: DevPtr, src: DevPtr, dst: DevPtr) {
+    if rows == 0 || dim == 0 {
+        return;
+    }
+    assert!(rows * dim < i32::MAX as usize);
+    gpu.launch(gpu.k.gather_rows, grid_1d(gpu, rows * dim), THREADS, &[Arg::I(rows as i32), Arg::I(dim as i32), Arg::P(idx), Arg::P(src), Arg::P(dst)]);
+}
+
+/// Sums NS double-word stats over the per-block partials written by the loss kernels
+fn sum_block_stats<const NS: usize>(s: &Scratch, blocks: usize) -> [f32; NS] {
+    let mut part = vec![0.0f32; blocks * NS * 2];
+    s.hi.download(&mut part);
+    let mut tot = [CompSum::default(); NS];
+    for b in 0..blocks {
+        for k in 0..NS {
+            tot[k].add_comp(CompSum { sum: part[(b * NS + k) * 2], comp: part[(b * NS + k) * 2 + 1] });
+        }
+    }
+    tot.map(|t| t.value())
+}
+
+/// Means over the minibatch of the clipped surrogate loss, entropy, approximate KL and clip fraction
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpoPolicyStats {
+    pub surrogate: f32,
+    pub entropy: f32,
+    pub approx_kl: f32,
+    pub clip_frac: f32,
+}
+
+/// GPU version of rlf_ppo::loss::policy_loss: writes dLoss/dlogits (rows × n) and returns the means
+#[allow(clippy::too_many_arguments)]
+pub fn ppo_policy_loss(gpu: &Gpu, s: &mut Scratch, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, old_logp: DevPtr, adv: DevPtr, clip: f32, ent_coef: f32, d_logits: DevPtr) -> PpoPolicyStats {
+    let blocks = rows.div_ceil(THREADS as usize);
+    s.ensure(blocks * 8);
+    let inv_m = 1.0 / rows as f32;
+    gpu.launch(gpu.k.ppo_policy_loss, (blocks as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(old_logp), Arg::P(adv),
+        Arg::F(clip), Arg::F(ent_coef), Arg::F(inv_m), Arg::P(d_logits), Arg::P(s.hi.ptr()),
+    ]);
+    let [l, h, kl, cf] = sum_block_stats::<4>(s, blocks);
+    PpoPolicyStats { surrogate: l * inv_m, entropy: h * inv_m, approx_kl: kl * inv_m, clip_frac: cf * inv_m }
+}
+
+/// GPU version of rlf_ppo::loss::value_loss: writes d_v and returns 0.5 · mean((v − target)²)
+pub fn ppo_value_loss(gpu: &Gpu, s: &mut Scratch, rows: usize, v: DevPtr, target: DevPtr, d_v: DevPtr) -> f32 {
+    let blocks = rows.div_ceil(THREADS as usize);
+    s.ensure(blocks * 2);
+    let inv_m = 1.0 / rows as f32;
+    gpu.launch(gpu.k.ppo_value_loss, (blocks as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::P(v), Arg::P(target), Arg::F(inv_m), Arg::P(d_v), Arg::P(s.hi.ptr()),
+    ]);
+    0.5 * sum_block_stats::<1>(s, blocks)[0] * inv_m
+}
+
+/// out = clamp((raw − mean) · inv_std, −clip, clip) per column of a (rows × dim) matrix
+#[allow(clippy::too_many_arguments)]
+pub fn normalize_obs(gpu: &Gpu, rows: usize, dim: usize, raw: DevPtr, mean: DevPtr, inv_std: DevPtr, clip: f32, out: DevPtr) {
+    if rows * dim == 0 {
+        return;
+    }
+    gpu.launch(gpu.k.normalize_obs, grid_1d(gpu, rows * dim), THREADS, &[
+        Arg::I(rows as i32), Arg::I(dim as i32), Arg::P(raw), Arg::P(mean), Arg::P(inv_std), Arg::F(clip), Arg::P(out),
+    ]);
+}
+
+/// Samples one action per row of `logits` (rows × n) with per-row xoshiro256++ states
+/// (`rng`: rows × 4 u64, stored as 8 u32 words per row). Writes actions (u32) and their log-probabilities.
+pub fn sample_actions(gpu: &Gpu, rows: usize, n: usize, logits: DevPtr, rng: DevPtr, actions: DevPtr, logp: DevPtr) {
+    if rows == 0 {
+        return;
+    }
+    gpu.launch(gpu.k.sample_actions, (rows.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(rng), Arg::P(actions), Arg::P(logp),
+    ]);
+}

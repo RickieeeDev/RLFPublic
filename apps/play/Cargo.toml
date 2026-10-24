@@ -1,0 +1,12 @@
+[package]
+name = "play"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rlf-common.workspace = true
+rlf-nn.workspace = true
+rlf-env.workspace = true
+rlf-ppo.workspace = true
+rocketsim.workspace = true
+rocketsim_vis = "0.3.2"

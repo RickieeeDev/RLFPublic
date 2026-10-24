@@ -1,0 +1,9 @@
+[package]
+name = "rlf-env"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rlf-common.workspace = true
+rocketsim.workspace = true
+rayon.workspace = true

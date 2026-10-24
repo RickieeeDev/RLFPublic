@@ -1,0 +1,531 @@
+// rlf CUDA kernels. All arithmetic is f32.
+//
+// Long sums use the same scheme as the CPU code (rlf_common::fsum): at most KC products are
+// accumulated in plain f32 (fused multiply-add, one rounding each), then folded into a
+// double-word (hi + lo) accumulator with error-free two_sum steps. Plain adds and multiplies
+// that must not be contracted or reordered use the explicit _rn intrinsics.
+
+#include <stdint.h>
+
+#define BM 128
+#define BN 64
+#define BK 16
+#define TM 8
+#define TN 4
+#define THREADS 256
+#define KC 128
+#define PAD 4
+
+// ---- double-word helpers ----
+
+__device__ __forceinline__ void two_sum(float a, float b, float &s, float &e) {
+    s = __fadd_rn(a, b);
+    float bb = __fsub_rn(s, a);
+    e = __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb));
+}
+
+// (hi, lo) += x, renormalized so |lo| stays below half an ulp of hi
+__device__ __forceinline__ void dw_add(float &hi, float &lo, float x) {
+    float s, e;
+    two_sum(hi, x, s, e);
+    two_sum(s, __fadd_rn(e, lo), hi, lo);
+}
+
+// (hi, lo) += (h2, l2)
+__device__ __forceinline__ void dw_add_dw(float &hi, float &lo, float h2, float l2) {
+    float s, e;
+    two_sum(hi, h2, s, e);
+    two_sum(s, __fadd_rn(e, __fadd_rn(lo, l2)), hi, lo);
+}
+
+// Activation codes match rlf_nn::Activation: 0 identity, 1 relu, 2 leaky relu(p), 3 tanh
+__device__ __forceinline__ float act_fwd(int code, float p, float x) {
+    switch (code) {
+        case 1: return fmaxf(x, 0.0f);
+        case 2: return x < 0.0f ? __fmul_rn(x, p) : x;
+        case 3: return tanhf(x);
+        default: return x;
+    }
+}
+
+// ---- GEMM ----
+//
+// C (M x N) = A' (M x K) . B' (K x N), where
+//   AT = false: A stored M x K (row-major), AT = true: A stored K x M
+//   BT = false: B stored N x K,             BT = true: B stored K x N
+// Grid: (ceil(N / BN), ceil(M / BM), splits). Each z slice covers k in [z * k_chunk, ...).
+// With part_hi != null the slice writes its double-word partial sums there (layout [z][M][N]),
+// otherwise it finishes: + bias[col], + old C if accumulate, then the activation.
+
+template <bool AT, bool BT>
+__device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__restrict__ A, const float *__restrict__ B, float *__restrict__ C,
+                                          const float *__restrict__ bias, int accumulate, int act, float act_p, int k_chunk,
+                                          float *__restrict__ part_hi, float *__restrict__ part_lo, int va, int vb) {
+    // Two stages: the next tile is stored into one while the current one is read from the other
+    __shared__ __align__(16) float As[2][BK][BM + PAD];
+    __shared__ __align__(16) float Bs[2][BK][BN + PAD];
+
+    const int tid = threadIdx.x;
+    const int tx = tid % (BN / TN), ty = tid / (BN / TN);
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    const int k_begin = blockIdx.z * k_chunk;
+    const int k_end = min(K, k_begin + k_chunk);
+    const int ntiles = k_end > k_begin ? (k_end - k_begin + BK - 1) / BK : 0;
+
+    // Global -> register staging for one tile: A is BM x BK = 512 float4 (2 per thread), B is
+    // BN x BK = 256 float4 (1 per thread). Each float4 runs along the operand's contiguous
+    // dimension: k for normal operands, m / n for transposed ones (va / vb: 16-byte aligned and
+    // that dimension a multiple of 4; otherwise elementwise loads).
+    float4 pa[2], pb;
+
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int idx = tid + i * THREADS;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (AT) {
+                // A stored K x M: 16 k rows x 32 groups of 4 m
+                int p = idx / (BM / 4), r = (idx % (BM / 4)) * 4;
+                int gp = k0 + p, gr = row0 + r;
+                if (gp < k_end) {
+                    const float *src = A + (size_t)gp * M + gr;
+                    if (va && gr < M) {
+                        v = *reinterpret_cast<const float4 *>(src);
+                    } else {
+                        if (gr < M) v.x = src[0];
+                        if (gr + 1 < M) v.y = src[1];
+                        if (gr + 2 < M) v.z = src[2];
+                        if (gr + 3 < M) v.w = src[3];
+                    }
+                }
+            } else {
+                // A stored M x K: 128 m rows x 4 groups of 4 k
+                int r = idx / (BK / 4), q = (idx % (BK / 4)) * 4;
+                int gr = row0 + r, gp = k0 + q;
+                if (gr < M) {
+                    const float *src = A + (size_t)gr * K + gp;
+                    if (va && gp < k_end) {
+                        v = *reinterpret_cast<const float4 *>(src);
+                    } else {
+                        if (gp < k_end) v.x = src[0];
+                        if (gp + 1 < k_end) v.y = src[1];
+                        if (gp + 2 < k_end) v.z = src[2];
+                        if (gp + 3 < k_end) v.w = src[3];
+                    }
+                }
+            }
+            pa[i] = v;
+        }
+        {
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (BT) {
+                // B stored K x N: 16 k rows x 16 groups of 4 n
+                int p = tid / (BN / 4), c = (tid % (BN / 4)) * 4;
+                int gp = k0 + p, gc = col0 + c;
+                if (gp < k_end) {
+                    const float *src = B + (size_t)gp * N + gc;
+                    if (vb && gc < N) {
+                        v = *reinterpret_cast<const float4 *>(src);
+                    } else {
+                        if (gc < N) v.x = src[0];
+                        if (gc + 1 < N) v.y = src[1];
+                        if (gc + 2 < N) v.z = src[2];
+                        if (gc + 3 < N) v.w = src[3];
+                    }
+                }
+            } else {
+                // B stored N x K: 64 n rows x 4 groups of 4 k
+                int c = tid / (BK / 4), q = (tid % (BK / 4)) * 4;
+                int gc = col0 + c, gp = k0 + q;
+                if (gc < N) {
+                    const float *src = B + (size_t)gc * K + gp;
+                    if (vb && gp < k_end) {
+                        v = *reinterpret_cast<const float4 *>(src);
+                    } else {
+                        if (gp < k_end) v.x = src[0];
+                        if (gp + 1 < k_end) v.y = src[1];
+                        if (gp + 2 < k_end) v.z = src[2];
+                        if (gp + 3 < k_end) v.w = src[3];
+                    }
+                }
+            }
+            pb = v;
+        }
+    };
+
+    // Register staging -> shared memory, always laid out [k][m] / [k][n]
+    auto store = [&](int s) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int idx = tid + i * THREADS;
+            if (AT) {
+                int p = idx / (BM / 4), r = (idx % (BM / 4)) * 4;
+                *reinterpret_cast<float4 *>(&As[s][p][r]) = pa[i];
+            } else {
+                int r = idx / (BK / 4), q = (idx % (BK / 4)) * 4;
+                As[s][q][r] = pa[i].x;
+                As[s][q + 1][r] = pa[i].y;
+                As[s][q + 2][r] = pa[i].z;
+                As[s][q + 3][r] = pa[i].w;
+            }
+        }
+        if (BT) {
+            int p = tid / (BN / 4), c = (tid % (BN / 4)) * 4;
+            *reinterpret_cast<float4 *>(&Bs[s][p][c]) = pb;
+        } else {
+            int c = tid / (BK / 4), q = (tid % (BK / 4)) * 4;
+            Bs[s][q][c] = pb.x;
+            Bs[s][q + 1][c] = pb.y;
+            Bs[s][q + 2][c] = pb.z;
+            Bs[s][q + 3][c] = pb.w;
+        }
+    };
+
+    float acc[TM][TN], hi[TM][TN], lo[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; i++)
+#pragma unroll
+        for (int j = 0; j < TN; j++) acc[i][j] = hi[i][j] = lo[i][j] = 0.0f;
+
+    if (ntiles > 0) {
+        load(k_begin);
+        store(0);
+    }
+    __syncthreads();
+
+    int since_flush = 0;
+    for (int t = 0; t < ntiles; t++) {
+        const int cur = t & 1;
+        // Issue the next tile's global loads first; they complete while this tile is computed
+        if (t + 1 < ntiles) load(k_begin + (t + 1) * BK);
+
+#pragma unroll
+        for (int kk = 0; kk < BK; kk++) {
+            float a[TM], b[TN];
+            float4 a0 = *reinterpret_cast<const float4 *>(&As[cur][kk][ty * TM]);
+            float4 a1 = *reinterpret_cast<const float4 *>(&As[cur][kk][ty * TM + 4]);
+            float4 b0 = *reinterpret_cast<const float4 *>(&Bs[cur][kk][tx * TN]);
+            a[0] = a0.x; a[1] = a0.y; a[2] = a0.z; a[3] = a0.w;
+            a[4] = a1.x; a[5] = a1.y; a[6] = a1.z; a[7] = a1.w;
+            b[0] = b0.x; b[1] = b0.y; b[2] = b0.z; b[3] = b0.w;
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+#pragma unroll
+                for (int j = 0; j < TN; j++) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+
+        // The other stage was last read in iteration t - 1, which ended with a barrier
+        if (t + 1 < ntiles) store(cur ^ 1);
+        __syncthreads();
+
+        since_flush += BK;
+        if (since_flush >= KC) {
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+#pragma unroll
+                for (int j = 0; j < TN; j++) {
+                    dw_add(hi[i][j], lo[i][j], acc[i][j]);
+                    acc[i][j] = 0.0f;
+                }
+            since_flush = 0;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TM; i++)
+#pragma unroll
+        for (int j = 0; j < TN; j++) dw_add(hi[i][j], lo[i][j], acc[i][j]);
+
+#pragma unroll
+    for (int i = 0; i < TM; i++) {
+        int r = row0 + ty * TM + i;
+        if (r >= M) continue;
+#pragma unroll
+        for (int j = 0; j < TN; j++) {
+            int c = col0 + tx * TN + j;
+            if (c >= N) continue;
+            size_t o = (size_t)r * N + c;
+            if (part_hi) {
+                size_t po = (size_t)blockIdx.z * M * N + o;
+                part_hi[po] = hi[i][j];
+                part_lo[po] = lo[i][j];
+            } else {
+                float h = hi[i][j], l = lo[i][j];
+                if (bias) dw_add(h, l, bias[c]);
+                if (accumulate) dw_add(h, l, C[o]);
+                C[o] = act_fwd(act, act_p, __fadd_rn(h, l));
+            }
+        }
+    }
+}
+
+#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part_hi, float *part_lo, int va, int vb
+#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part_hi, part_lo, va, vb
+
+extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_nt(GEMM_ARGS) { gemm_body<false, false>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_nn(GEMM_ARGS) { gemm_body<false, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_tn(GEMM_ARGS) { gemm_body<true, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(THREADS, 2) gemm_tt(GEMM_ARGS) { gemm_body<true, false>(GEMM_PASS); }
+
+// Sums the k-split partials of each element (in split order, deterministic) and finishes like gemm_body
+extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *part_hi, const float *part_lo, float *C, const float *bias,
+                                       int accumulate, int act, float act_p) {
+    size_t n = (size_t)M * N;
+    for (size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x; o < n; o += (size_t)gridDim.x * blockDim.x) {
+        float h = 0.0f, l = 0.0f;
+        for (int z = 0; z < splits; z++) dw_add_dw(h, l, part_hi[(size_t)z * n + o], part_lo[(size_t)z * n + o]);
+        if (bias) dw_add(h, l, bias[o % N]);
+        if (accumulate) dw_add(h, l, C[o]);
+        C[o] = act_fwd(act, act_p, __fadd_rn(h, l));
+    }
+}
+
+// ---- elementwise ----
+
+// g *= f'(z), from the activation output y (matches rlf_nn::Activation::backprop exactly)
+extern "C" __global__ void act_backward(int n, int code, float p, const float *y, float *g) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float yi = y[i];
+        switch (code) {
+            case 1: if (yi <= 0.0f) g[i] = 0.0f; break;
+            case 2: if (yi < 0.0f) g[i] = __fmul_rn(g[i], p); break;
+            case 3: g[i] = __fmul_rn(g[i], __fmul_rn(__fsub_rn(1.0f, yi), __fadd_rn(1.0f, yi))); break;
+            default: break;
+        }
+    }
+}
+
+// Adam, written to match rlf_nn::Adam::step bit for bit (same operations, same rounding order)
+extern "C" __global__ void adam_step(int n, float *p, const float *g, float *m, float *v, float b1, float b2, float eps, float step_size, float bc2_sqrt) {
+    const float one_m_b1 = __fsub_rn(1.0f, b1), one_m_b2 = __fsub_rn(1.0f, b2);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float gi = g[i];
+        float mi = fmaf(one_m_b1, __fsub_rn(gi, m[i]), m[i]);
+        float vi = fmaf(one_m_b2, __fsub_rn(__fmul_rn(gi, gi), v[i]), v[i]);
+        m[i] = mi;
+        v[i] = vi;
+        float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(vi), bc2_sqrt), eps);
+        p[i] = __fsub_rn(p[i], __fdiv_rn(__fmul_rn(step_size, mi), denom));
+    }
+}
+
+extern "C" __global__ void scale(int n, float s, float *x) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __fmul_rn(x[i], s);
+}
+
+// ---- reductions ----
+
+// Column sums of X (rows x cols): grid (ceil(cols / 256), chunks), chunk z covers rows_per_chunk rows.
+// Writes double-word partials [z][cols].
+extern "C" __global__ void col_sums_partial(int rows, int cols, int rows_per_chunk, const float *X, float *part_hi, float *part_lo) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    int r0 = blockIdx.y * rows_per_chunk, r1 = min(rows, r0 + rows_per_chunk);
+    float acc = 0.0f, hi = 0.0f, lo = 0.0f;
+    int cnt = 0;
+    for (int r = r0; r < r1; r++) {
+        acc = __fadd_rn(acc, X[(size_t)r * cols + c]);
+        if (++cnt == KC) {
+            dw_add(hi, lo, acc);
+            acc = 0.0f;
+            cnt = 0;
+        }
+    }
+    dw_add(hi, lo, acc);
+    part_hi[(size_t)blockIdx.y * cols + c] = hi;
+    part_lo[(size_t)blockIdx.y * cols + c] = lo;
+}
+
+extern "C" __global__ void col_sums_final(int cols, int chunks, const float *part_hi, const float *part_lo, float *out, int accumulate) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    float h = 0.0f, l = 0.0f;
+    for (int z = 0; z < chunks; z++) dw_add_dw(h, l, part_hi[(size_t)z * cols + c], part_lo[(size_t)z * cols + c]);
+    if (accumulate) dw_add(h, l, out[c]);
+    out[c] = __fadd_rn(h, l);
+}
+
+// Σ x² per block (blockDim 256), double-word, tree-reduced in a fixed order. Output [gridDim.x] pairs.
+extern "C" __global__ void sumsq_partial(int n, const float *x, float *out_hi, float *out_lo) {
+    __shared__ float sh[256], sl[256];
+    float acc = 0.0f, hi = 0.0f, lo = 0.0f;
+    int cnt = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        acc = fmaf(x[i], x[i], acc);
+        if (++cnt == KC) {
+            dw_add(hi, lo, acc);
+            acc = 0.0f;
+            cnt = 0;
+        }
+    }
+    dw_add(hi, lo, acc);
+    sh[threadIdx.x] = hi;
+    sl[threadIdx.x] = lo;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            float h = sh[threadIdx.x], l = sl[threadIdx.x];
+            dw_add_dw(h, l, sh[threadIdx.x + s], sl[threadIdx.x + s]);
+            sh[threadIdx.x] = h;
+            sl[threadIdx.x] = l;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out_hi[blockIdx.x] = sh[0];
+        out_lo[blockIdx.x] = sl[0];
+    }
+}
+
+// ---- PPO ----
+
+// dst[r * dim + j] = src[idx[r] * dim + j], as raw 32-bit words (bit-exact for floats and ints)
+extern "C" __global__ void gather_rows(int rows, int dim, const int *idx, const uint32_t *src, uint32_t *dst) {
+    size_t n = (size_t)rows * dim;
+    for (size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x; o < n; o += (size_t)gridDim.x * blockDim.x) {
+        size_t r = o / dim, j = o % dim;
+        dst[o] = src[(size_t)idx[r] * dim + j];
+    }
+}
+
+// Block-wide sum of NS double-word stats into part[blockIdx.x][NS][2] (fixed tree order).
+// sh must hold 2 * NS * 256 floats; blockDim must be 256.
+template <int NS>
+__device__ __forceinline__ void block_stats(float (&hi)[NS], float (&lo)[NS], float *sh, float *part) {
+    const int t = threadIdx.x;
+    for (int k = 0; k < NS; k++) {
+        sh[(2 * k) * 256 + t] = hi[k];
+        sh[(2 * k + 1) * 256 + t] = lo[k];
+    }
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            for (int k = 0; k < NS; k++) {
+                float h = sh[(2 * k) * 256 + t], l = sh[(2 * k + 1) * 256 + t];
+                dw_add_dw(h, l, sh[(2 * k) * 256 + t + s], sh[(2 * k + 1) * 256 + t + s]);
+                sh[(2 * k) * 256 + t] = h;
+                sh[(2 * k + 1) * 256 + t] = l;
+            }
+        }
+        __syncthreads();
+    }
+    if (t == 0)
+        for (int k = 0; k < NS; k++) {
+            part[(blockIdx.x * NS + k) * 2] = sh[(2 * k) * 256];
+            part[(blockIdx.x * NS + k) * 2 + 1] = sh[(2 * k + 1) * 256];
+        }
+}
+
+// Clipped-surrogate PPO loss with entropy bonus, one thread per row (same math as rlf_ppo::loss::policy_loss).
+// Writes dLoss/dlogits (rows x n) and per-block sums of: -min(surr1, surr2), entropy, (r - 1) - ln r, clipped.
+extern "C" __global__ void __launch_bounds__(256) ppo_policy_loss(int rows, int n, const float *logits, const uint32_t *actions, const float *old_logp,
+                                                                 const float *adv, float clip, float ent_coef, float inv_m, float *d_logits, float *part) {
+    __shared__ float sh[2 * 4 * 256];
+    float hi[4] = {0, 0, 0, 0}, lo[4] = {0, 0, 0, 0};
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) {
+        const float *z = logits + (size_t)i * n;
+        float *d = d_logits + (size_t)i * n;
+        float m = -INFINITY;
+        for (int j = 0; j < n; j++) m = fmaxf(m, z[j]);
+        float sh_ = 0.0f, sl = 0.0f;
+        for (int j = 0; j < n; j++) dw_add(sh_, sl, expf(__fsub_rn(z[j], m)));
+        float lse = __fadd_rn(m, logf(__fadd_rn(sh_, sl)));
+        // Entropy H = -sum p lp
+        float hh = 0.0f, hl = 0.0f;
+        for (int j = 0; j < n; j++) {
+            float lp = __fsub_rn(z[j], lse);
+            dw_add(hh, hl, -__fmul_rn(expf(lp), lp));
+        }
+        float h = __fadd_rn(hh, hl);
+        int a = (int)actions[i];
+        float lp_a = __fsub_rn(z[a], lse);
+        float log_ratio = __fsub_rn(lp_a, old_logp[i]);
+        float ratio = expf(log_ratio);
+        float surr1 = __fmul_rn(ratio, adv[i]);
+        float surr2 = __fmul_rn(fminf(fmaxf(ratio, 1.0f - clip), 1.0f + clip), adv[i]);
+        float g_a = surr1 <= surr2 ? __fmul_rn(__fmul_rn(-adv[i], ratio), inv_m) : 0.0f;
+        float ent_scale = __fmul_rn(ent_coef, inv_m);
+        for (int j = 0; j < n; j++) {
+            float lp = __fsub_rn(z[j], lse);
+            float p = expf(lp);
+            float surrogate = j == a ? __fmul_rn(g_a, __fsub_rn(1.0f, p)) : __fmul_rn(-g_a, p);
+            d[j] = fmaf(__fmul_rn(ent_scale, p), __fadd_rn(lp, h), surrogate);
+        }
+        hi[0] = -fminf(surr1, surr2);
+        hi[1] = h;
+        hi[2] = __fsub_rn(__fsub_rn(ratio, 1.0f), log_ratio);
+        hi[3] = fabsf(__fsub_rn(ratio, 1.0f)) > clip ? 1.0f : 0.0f;
+    }
+    block_stats<4>(hi, lo, sh, part);
+}
+
+// 0.5 * mean((v - target)^2): writes d_v = (v - target) / M and per-block sums of (v - target)^2
+extern "C" __global__ void __launch_bounds__(256) ppo_value_loss(int rows, const float *v, const float *target, float inv_m, float *d_v, float *part) {
+    __shared__ float sh[2 * 256];
+    float hi[1] = {0}, lo[1] = {0};
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) {
+        float e = __fsub_rn(v[i], target[i]);
+        d_v[i] = __fmul_rn(e, inv_m);
+        hi[0] = __fmul_rn(e, e);
+    }
+    block_stats<1>(hi, lo, sh, part);
+}
+
+// ---- rollout collection ----
+
+// out = clamp((raw - mean) * inv_std, -clip, clip), elementwise per column (matches
+// rlf_ppo::normalize::ObsNormalizer::apply bit for bit)
+extern "C" __global__ void normalize_obs(int rows, int dim, const float *raw, const float *mean, const float *inv_std, float clip, float *out) {
+    size_t n = (size_t)rows * dim;
+    for (size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x; o < n; o += (size_t)gridDim.x * blockDim.x) {
+        int j = (int)(o % dim);
+        float v = __fmul_rn(__fsub_rn(raw[o], mean[j]), inv_std[j]);
+        out[o] = fminf(fmaxf(v, -clip), clip);
+    }
+}
+
+// xoshiro256++ (same generator as rlf_common::Rng)
+__device__ __forceinline__ uint64_t rotl64(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+__device__ __forceinline__ uint64_t xoshiro_next(uint64_t *s) {
+    uint64_t result = rotl64(s[0] + s[3], 23) + s[0];
+    uint64_t t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rotl64(s[3], 45);
+    return result;
+}
+
+// One thread per row: log-softmax of the logits, then an action by inverse CDF with that row's
+// own RNG stream (state: 4 x u64 per row). Writes the action and its log-probability.
+// Same procedure as rlf_ppo::dist::{log_softmax, sample}.
+extern "C" __global__ void sample_actions(int rows, int n, const float *logits, uint64_t *rng, uint32_t *actions, float *logp) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    const float *z = logits + (size_t)i * n;
+    float m = -INFINITY;
+    for (int j = 0; j < n; j++) m = fmaxf(m, z[j]);
+    float sh = 0.0f, sl = 0.0f;
+    for (int j = 0; j < n; j++) dw_add(sh, sl, expf(__fsub_rn(z[j], m)));
+    float lse = __fadd_rn(m, logf(__fadd_rn(sh, sl)));
+    // Total probability mass, as on the CPU (scaling u by it makes the inverse CDF exact)
+    float th = 0.0f, tl = 0.0f;
+    for (int j = 0; j < n; j++) dw_add(th, tl, expf(__fsub_rn(z[j], lse)));
+    uint64_t *s = rng + (size_t)i * 4;
+    float u01 = (float)(xoshiro_next(s) >> 40) * (1.0f / 16777216.0f);
+    float u = __fmul_rn(u01, __fadd_rn(th, tl));
+    float ch = 0.0f, cl = 0.0f;
+    int pick = -1, last_nonzero = 0;
+    for (int j = 0; j < n; j++) {
+        float p = expf(__fsub_rn(z[j], lse));
+        if (p > 0.0f) last_nonzero = j;
+        dw_add(ch, cl, p);
+        if (pick < 0 && u < __fadd_rn(ch, cl)) pick = j;
+    }
+    if (pick < 0) pick = last_nonzero;
+    actions[i] = (uint32_t)pick;
+    logp[i] = __fsub_rn(z[pick], lse);
+}

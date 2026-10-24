@@ -1,0 +1,247 @@
+//! Environment layer tests. They need the soccar collision meshes in <workspace>/collision_meshes.
+
+use rlf_common::Rng;
+use rlf_env::reward::{BallToGoalReward, GoalReward, TouchBallReward, VelocityToBallReward};
+use rlf_env::*;
+use rocketsim::{Arena, Vec3A};
+use std::sync::Arc;
+
+const MESHES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../collision_meshes");
+const SOCCAR_FAMILY: [GameMode; 3] = [GameMode::Soccar, GameMode::Heatseeker, GameMode::Snowday];
+
+fn components(reward: Box<dyn RewardFn>, terminals: Vec<Box<dyn TerminalCondition>>, setter: Box<dyn StateSetter>) -> EnvComponents {
+    EnvComponents { obs: Arc::new(DefaultObs), actions: Arc::new(DiscreteActions::new()), reward, terminals, setter }
+}
+
+fn default_components() -> EnvComponents {
+    let reward = CombinedReward::new(vec![
+        (Box::new(GoalReward::default()), 10.0),
+        (Box::new(TouchBallReward::default()), 0.5),
+        (Box::new(VelocityToBallReward), 0.05),
+        (Box::new(BallToGoalReward), 0.1),
+    ]);
+    components(Box::new(reward), vec![Box::new(GoalScored), Box::new(Timeout::new(300))], Box::new(KickoffSetter))
+}
+
+#[test]
+fn action_table_is_valid_and_unique() {
+    let a = DiscreteActions::new();
+    let t = a.table();
+    println!("{} discrete actions", t.len());
+    for (i, x) in t.iter().enumerate() {
+        for v in [x.throttle, x.steer, x.pitch, x.yaw, x.roll] {
+            assert!((-1.0..=1.0).contains(&v));
+        }
+        for y in &t[i + 1..] {
+            let same = x.throttle == y.throttle && x.steer == y.steer && x.pitch == y.pitch && x.yaw == y.yaw && x.roll == y.roll && x.jump == y.jump && x.boost == y.boost && x.handbrake == y.handbrake;
+            assert!(!same, "duplicate action {x:?}");
+        }
+    }
+}
+
+#[test]
+fn pad_mirror_is_an_involution() {
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    let info = ModeInfo::new(&Arena::new(GameMode::Soccar));
+    assert_eq!(info.num_pads(), 34);
+    for i in 0..info.num_pads() {
+        let j = info.pad_mirror[i];
+        assert_eq!(info.pad_mirror[j], i);
+        assert!((info.pad_pos[j] - mirror(info.pad_pos[i])).length() < 1.0);
+        assert_eq!(info.pad_is_big[i], info.pad_is_big[j]);
+    }
+}
+
+#[test]
+fn goal_targets_are_mirrored() {
+    init_meshes(MESHES, &SOCCAR_FAMILY).unwrap();
+    for mode in SOCCAR_FAMILY {
+        let info = ModeInfo::new(&Arena::new(mode));
+        assert!(info.own_goal(Team::Blue).y < 0.0 && info.opp_goal(Team::Blue).y > 0.0);
+        assert_eq!(info.own_goal(Team::Orange), mirror(info.own_goal(Team::Blue)));
+    }
+}
+
+/// Kickoff spawns with the ball at rest in the center (Heatseeker's kickoff ball is off-center,
+/// which is not symmetric), so the whole field is point-symmetric
+#[derive(Clone)]
+struct CenteredKickoff;
+
+impl StateSetter for CenteredKickoff {
+    fn reset(&mut self, arena: &mut Arena, _: &ModeInfo, rng: &mut Rng) {
+        arena.reset_to_random_kickoff(Some(rng.next_u64()));
+        arena.edit_ball_state(|b| {
+            b.phys.pos = Vec3A::new(0.0, 0.0, b.phys.pos.z);
+            b.phys.vel = Vec3A::ZERO;
+            b.phys.ang_vel = Vec3A::ZERO;
+            b.hs_info.y_target_dir = 0;
+        });
+    }
+}
+
+/// On a symmetric field, Blue car i (in its view) must see exactly what Orange car i sees in its
+/// mirrored view. This checks every mirrored quantity at once.
+#[test]
+fn kickoff_observations_are_team_symmetric() {
+    init_meshes(MESHES, &SOCCAR_FAMILY).unwrap();
+    for mode in SOCCAR_FAMILY {
+        for size in 1..=3 {
+            let comps = components(default_components().reward, vec![Box::new(GoalScored)], Box::new(CenteredKickoff));
+            let mut pool = EnvPool::new(&[EnvConfig::new(mode, size, size)], comps, MESHES, 3).unwrap();
+            let d = pool.obs_dim();
+            let mut obs = vec![0.0; pool.num_agents() * d];
+            pool.reset(&mut obs);
+            for i in 0..size {
+                let blue = &obs[i * d..(i + 1) * d];
+                let orange = &obs[(size + i) * d..(size + i + 1) * d];
+                for k in 0..d {
+                    assert!((blue[k] - orange[k]).abs() < 1e-5, "{mode:?} {size}v{size} car {i}: obs[{k}] blue {} vs orange {}", blue[k], orange[k]);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BallIntoGoal {
+    /// +1: ball heads into the +Y (Orange) goal, so Blue scores
+    side: f32,
+}
+
+impl StateSetter for BallIntoGoal {
+    fn reset(&mut self, arena: &mut Arena, _: &ModeInfo, rng: &mut Rng) {
+        arena.reset_to_random_kickoff(Some(rng.next_u64()));
+        let side = self.side;
+        arena.edit_ball_state(|b| {
+            b.phys.pos = Vec3A::new(0.0, 5000.0 * side, 200.0);
+            b.phys.vel = Vec3A::new(0.0, 3000.0 * side, 0.0);
+        });
+    }
+}
+
+#[test]
+fn goal_is_detected_and_attributed() {
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    for (side, scorer) in [(1.0, Team::Blue), (-1.0, Team::Orange)] {
+        let comps = components(Box::new(GoalReward::default()), vec![Box::new(GoalScored), Box::new(Timeout::new(100))], Box::new(BallIntoGoal { side }));
+        let mut pool = EnvPool::new(&[EnvConfig::new(GameMode::Soccar, 2, 2)], comps, MESHES, 1).unwrap();
+        let mut buf = pool.new_buffers();
+        pool.reset(&mut buf.obs);
+        let actions = vec![0u32; pool.num_agents()];
+        let mut steps = 0;
+        while buf.episodes.is_empty() {
+            pool.step(&actions, &mut buf);
+            steps += 1;
+            assert!(steps < 20, "no goal");
+        }
+        let ep = buf.episodes[0];
+        assert_eq!(ep.scored_by, Some(scorer));
+        assert!(!ep.truncated);
+        for (i, &r) in buf.rewards.iter().enumerate() {
+            let team = if i < 2 { Team::Blue } else { Team::Orange };
+            assert_eq!(r, if team == scorer { 1.0 } else { -1.0 });
+            assert_eq!(buf.terminated[i], 1);
+            assert_eq!(buf.truncated[i], 0);
+        }
+        // Auto-reset put the ball back out of the goal
+        assert!(pool.state(0).ball.pos.y.abs() < 5100.0 && pool.state(0).goal_scored_by.is_none());
+    }
+}
+
+#[test]
+fn timeout_truncates_with_final_obs() {
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    let comps = components(Box::new(GoalReward::default()), vec![Box::new(GoalScored), Box::new(Timeout::new(5))], Box::new(KickoffSetter));
+    let mut pool = EnvPool::new(&[EnvConfig::new(GameMode::Soccar, 1, 1)], comps, MESHES, 1).unwrap();
+    let mut buf = pool.new_buffers();
+    pool.reset(&mut buf.obs);
+    let actions = vec![2u32; 2];
+    for step in 1..=5 {
+        let before = buf.obs.clone();
+        pool.step(&actions, &mut buf);
+        let done = step == 5;
+        assert_eq!(buf.truncated[0], done as u8, "step {step}");
+        assert_eq!(buf.terminated[0], 0);
+        if done {
+            assert_eq!(buf.episodes.len(), 1);
+            assert_eq!(buf.episodes[0].length, 5);
+            // The final obs is the moved-on state, the new obs is a fresh kickoff
+            assert_ne!(buf.final_obs, buf.obs);
+            assert_ne!(buf.final_obs, before);
+        }
+    }
+}
+
+#[test]
+fn same_seed_is_bit_identical() {
+    init_meshes(MESHES, &SOCCAR_FAMILY).unwrap();
+    let configs = [EnvConfig::new(GameMode::Soccar, 1, 1), EnvConfig::new(GameMode::Heatseeker, 2, 2), EnvConfig::new(GameMode::Snowday, 3, 3)];
+    let run = || {
+        let comps = components(default_components().reward, vec![Box::new(GoalScored), Box::new(Timeout::new(40))], Box::new(WeightedSetter::new(vec![(Box::new(KickoffSetter), 1.0), (Box::new(RandomSetter::default()), 1.0)])));
+        let mut pool = EnvPool::new(&configs, comps, MESHES, 77).unwrap();
+        let mut buf = pool.new_buffers();
+        pool.reset(&mut buf.obs);
+        let mut rng = Rng::new(5);
+        let mut trace = Vec::new();
+        for _ in 0..100 {
+            let actions: Vec<u32> = (0..pool.num_agents()).map(|_| rng.below(pool.num_actions() as u64) as u32).collect();
+            pool.step(&actions, &mut buf);
+            trace.extend(buf.obs.iter().map(|x| x.to_bits()));
+            trace.extend(buf.rewards.iter().map(|x| x.to_bits()));
+        }
+        trace
+    };
+    assert!(run() == run(), "two runs with the same seed diverged");
+}
+
+#[test]
+fn zero_sum_shaping_sums_to_zero() {
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    let reward = CombinedReward::new(vec![(Box::new(VelocityToBallReward), 1.0), (Box::new(BallToGoalReward), 1.0)]).with_team_shaping(0.3, 1.0);
+    let comps = components(Box::new(reward), vec![Box::new(Timeout::new(50))], Box::new(RandomSetter::default()));
+    let mut pool = EnvPool::new(&[EnvConfig::new(GameMode::Soccar, 3, 3)], comps, MESHES, 9).unwrap();
+    let mut buf = pool.new_buffers();
+    pool.reset(&mut buf.obs);
+    let mut rng = Rng::new(1);
+    for _ in 0..50 {
+        let actions: Vec<u32> = (0..6).map(|_| rng.below(pool.num_actions() as u64) as u32).collect();
+        pool.step(&actions, &mut buf);
+        let total: f32 = buf.rewards.iter().sum();
+        let scale: f32 = buf.rewards.iter().map(|r| r.abs()).sum::<f32>().max(1e-6);
+        assert!(total.abs() <= 1e-5 * scale, "sum {total}");
+    }
+    let stats = pool.drain_reward_stats();
+    assert_eq!(stats.means().len(), 2);
+}
+
+/// Random play in every available mode and team size: finite, bounded observations
+#[test]
+fn random_play_gives_finite_obs_everywhere() {
+    let mut modes = SOCCAR_FAMILY.to_vec();
+    for m in [GameMode::Hoops, GameMode::Dropshot] {
+        if init_meshes(MESHES, &[m]).is_ok() {
+            modes.push(m);
+        } else {
+            println!("skipping {m:?}: no collision meshes");
+        }
+    }
+    init_meshes(MESHES, &modes).unwrap();
+    let configs: Vec<EnvConfig> = modes.iter().flat_map(|&m| [EnvConfig::new(m, 1, 1), EnvConfig::new(m, 2, 2), EnvConfig::new(m, 3, 3), EnvConfig::new(m, 1, 0)]).collect();
+    let comps = components(default_components().reward, vec![Box::new(GoalScored), Box::new(NoTouchTimeout::new(60)), Box::new(Timeout::new(200))], Box::new(WeightedSetter::new(vec![(Box::new(KickoffSetter), 1.0), (Box::new(RandomSetter::default()), 1.0)])));
+    let mut pool = EnvPool::new(&configs, comps, MESHES, 11).unwrap();
+    let mut buf = pool.new_buffers();
+    pool.reset(&mut buf.obs);
+    let mut rng = Rng::new(2);
+    let mut episodes = 0;
+    let mut goals = 0;
+    for _ in 0..1000 {
+        let actions: Vec<u32> = (0..pool.num_agents()).map(|_| rng.below(pool.num_actions() as u64) as u32).collect();
+        pool.step(&actions, &mut buf);
+        assert!(buf.obs.iter().all(|x| x.is_finite() && x.abs() < 50.0), "bad obs value");
+        assert!(buf.rewards.iter().all(|x| x.is_finite()));
+        episodes += buf.episodes.len();
+        goals += buf.episodes.iter().filter(|e| e.scored_by.is_some()).count();
+    }
+    println!("{} agents, obs dim {}, {episodes} episodes, {goals} goals", pool.num_agents(), pool.obs_dim());
+    assert!(episodes > 0);
+}

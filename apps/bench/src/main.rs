@@ -3,6 +3,8 @@
 //!   bench sim [--mode soccar|hoops|heatseeker|snowday|dropshot|void] [--team-size N] [--arenas N]
 //!             [--tick-skip N] [--seconds S] [--threads N] [--meshes DIR]
 //!   bench nn  [--batch N] [--seconds S] [--threads N]
+//!   bench gpu [--batch N] [--seconds S]
+//!   bench env [--mode M] [--team-size N] [--arenas N] [--seconds S] [--threads N] [--meshes DIR]
 
 use rayon::prelude::*;
 use rlf_common::Rng;
@@ -199,6 +201,283 @@ fn bench_nn(args: &Args) {
     println!("  fwd+bwd+adam     : {:>10.0} samples/s ({:.1} ms/batch)", batch as f32 / dt, dt * 1e3);
 }
 
+fn bench_env(args: &Args) {
+    use rlf_env::reward::{BallToGoalReward, FaceBallReward, GoalReward, TouchBallReward, VelocityToBallReward};
+    use rlf_env::*;
+    use std::sync::Arc;
+
+    let mode_name: String = args.get("mode", "soccar".to_string());
+    let mode = parse_mode(&mode_name).unwrap_or_else(|| panic!("unknown mode {mode_name}"));
+    let team_size: usize = args.get("team-size", 1);
+    let n_arenas: usize = args.get("arenas", 512);
+    let seconds: f32 = args.get("seconds", 6.0);
+    let dir: String = args.get("meshes", "collision_meshes".to_string());
+
+    let reward = CombinedReward::new(vec![
+        (Box::new(GoalReward::default()), 10.0),
+        (Box::new(TouchBallReward::default()), 0.5),
+        (Box::new(VelocityToBallReward), 0.05),
+        (Box::new(BallToGoalReward), 0.1),
+        (Box::new(FaceBallReward), 0.01),
+    ])
+    .with_team_shaping(0.0, 1.0);
+    let comps = EnvComponents {
+        obs: Arc::new(DefaultObs),
+        actions: Arc::new(DiscreteActions::new()),
+        reward: Box::new(reward),
+        terminals: vec![Box::new(GoalScored), Box::new(NoTouchTimeout::new(450)), Box::new(Timeout::new(3600))],
+        setter: Box::new(WeightedSetter::new(vec![(Box::new(KickoffSetter), 1.0), (Box::new(RandomSetter::default()), 1.0)])),
+    };
+    let configs = vec![EnvConfig::new(mode, team_size, team_size); n_arenas];
+    let mut pool = match EnvPool::new(&configs, comps, &dir, 1) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let mut buf = pool.new_buffers();
+    pool.reset(&mut buf.obs);
+    let mut rng = Rng::new(3);
+    let na = pool.num_actions() as u64;
+    let mut actions = vec![0u32; pool.num_agents()];
+    println!("env bench: {mode:?} {team_size}v{team_size}, {n_arenas} arenas, {} agents, obs dim {}, {} actions, {} threads", pool.num_agents(), pool.obs_dim(), na, rayon::current_num_threads());
+
+    let mut run = |pool: &mut EnvPool, buf: &mut StepBuffers| {
+        // Change each agent's action every 4 steps, roughly like a policy would
+        for a in actions.iter_mut() {
+            if rng.below(4) == 0 {
+                *a = rng.below(na) as u32;
+            }
+        }
+        pool.step(&actions, buf);
+        buf.episodes.len()
+    };
+    for _ in 0..20 {
+        run(&mut pool, &mut buf);
+    }
+    let start = Instant::now();
+    let (mut iters, mut episodes) = (0u64, 0usize);
+    while start.elapsed() < Duration::from_secs_f32(seconds) {
+        episodes += run(&mut pool, &mut buf);
+        iters += 1;
+    }
+    let dt = start.elapsed().as_secs_f32();
+    println!("  agent steps/s : {:>12.0}  (sim + rewards + obs + resets)", iters as f32 * pool.num_agents() as f32 / dt);
+    println!("  episodes      : {episodes}");
+    for (name, mean) in pool.drain_reward_stats().means() {
+        println!("  reward {name:<13}: {mean:>9.5} mean per agent step");
+    }
+}
+
+fn bench_gpu(args: &Args) {
+    use rlf_cuda::ops::{self, GpuAdam, Layout, Scratch};
+    use rlf_cuda::{DeviceBuffer, Gpu, GpuMlp};
+
+    let batch: usize = args.get("batch", 16384);
+    let seconds: f32 = args.get("seconds", 3.0);
+    let g = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("no CUDA GPU: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("gpu bench: {} ({} SMs)", g.name, g.sm_count);
+    let mut rng = Rng::new(1);
+    let mut s = Scratch::new(&g);
+
+    let timed = |f: &mut dyn FnMut()| {
+        f();
+        g.sync();
+        let start = Instant::now();
+        let mut reps = 0u32;
+        while start.elapsed().as_secs_f32() < seconds {
+            f();
+            g.sync();
+            reps += 1;
+        }
+        start.elapsed().as_secs_f32() / reps as f32
+    };
+
+    for (layout, m, n, k) in [(Layout::Nt, 8192, 1024, 1024), (Layout::Nn, 8192, 1024, 1024), (Layout::Tn, 1024, 1024, 8192)] {
+        let a = DeviceBuffer::from_slice(&g, &(0..m * k).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+        let b = DeviceBuffer::from_slice(&g, &(0..n * k).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+        let c = DeviceBuffer::<f32>::zeros(&g, m * n);
+        let dt = timed(&mut || ops::gemm(&g, &mut s, layout, m, n, k, a.ptr(), b.ptr(), c.ptr(), None, false, Activation::Identity));
+        println!("  gemm {layout:?} {m}x{n}x{k}: {:.2} TFLOP/s", 2.0 * (m * n * k) as f32 / dt / 1e12);
+    }
+
+    let dims = [360, 1024, 1024, 512, 90];
+    let mut mlp = Mlp::new(&dims, Activation::Relu, Activation::Identity);
+    init::init_orthogonal(&mut mlp, 2f32.sqrt(), 0.01, &mut rng);
+    let mut gm = GpuMlp::from_cpu(&g, &mlp);
+    println!("  mlp {dims:?}: {:.2}M params, batch {batch}", mlp.num_params() as f32 / 1e6);
+    let x_host: Vec<f32> = (0..batch * dims[0]).map(|_| rng.range_f32(-1.0, 1.0)).collect();
+    let mut out_host = vec![0.0f32; batch * dims[4]];
+    let mut x = DeviceBuffer::from_slice(&g, &x_host);
+
+    let dt = timed(&mut || {
+        gm.forward(&x, batch);
+    });
+    println!("  forward (on GPU)           : {:>10.0} samples/s ({:.2} ms/batch)", batch as f32 / dt, dt * 1e3);
+    let dt = timed(&mut || {
+        x.upload(&x_host);
+        gm.forward(&x, batch).download(&mut out_host);
+    });
+    println!("  forward + host copies      : {:>10.0} samples/s ({:.2} ms/batch)", batch as f32 / dt, dt * 1e3);
+
+    let d = DeviceBuffer::from_slice(&g, &(0..batch * dims[4]).map(|_| rng.range_f32(-1.0, 1.0) / batch as f32).collect::<Vec<f32>>());
+    let mut grads = DeviceBuffer::zeros(&g, gm.num_params());
+    let mut adam = GpuAdam::new(&g, gm.num_params(), 3e-4);
+    let dt = timed(&mut || {
+        gm.forward(&x, batch);
+        gm.backward(&d, &mut grads, false);
+        adam.step(&g, &mut gm.params, &grads);
+    });
+    println!("  fwd + bwd + adam           : {:>10.0} samples/s ({:.2} ms/batch)", batch as f32 / dt, dt * 1e3);
+}
+
+fn bench_contention(_args: &Args) {
+    use rlf_cuda::ops::{self, GpuAdam, Scratch};
+    use rlf_cuda::{DeviceBuffer, Gpu, GpuMlp, HostBuffer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let g = Gpu::new(0).expect("CUDA GPU");
+    let mut rng = Rng::new(1);
+    let make = |rng: &mut Rng, out: usize| {
+        let mut m = Mlp::new(&[360, 512, 512, out], Activation::LeakyRelu(0.01), Activation::Identity);
+        init::init_orthogonal(&mut m, 2f32.sqrt(), 0.01, rng);
+        m
+    };
+    let (infer_cpu, train_cpu) = (make(&mut rng, 90), make(&mut rng, 90));
+    let stop = AtomicBool::new(false);
+
+    // Inference like the collector: upload 1024 x 360 (pinned), forward, download logits (pinned)
+    let run_infer = |label: &str, high: bool| {
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                if high {
+                    rlf_cuda::use_high_priority_streams();
+                }
+                let mut m = GpuMlp::from_cpu(&g, &infer_cpu);
+                let mut x_host = HostBuffer::<f32>::new(Some(&g), 1024 * 360);
+                x_host.iter_mut().enumerate().for_each(|(i, v)| *v = (i % 7) as f32 * 0.1);
+                let mut x = DeviceBuffer::<f32>::zeros(&g, 1024 * 360);
+                let mut out = HostBuffer::<f32>::new(Some(&g), 1024 * 90);
+                let mut times = Vec::new();
+                for i in 0..400 {
+                    let t = Instant::now();
+                    x.upload(&x_host);
+                    m.forward(&x, 1024).download(&mut out);
+                    if i >= 50 {
+                        times.push(t.elapsed().as_secs_f32() * 1e3);
+                    }
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                times
+            });
+            let t = h.join().unwrap();
+            println!("  {label:<34} median {:.3} ms  p90 {:.3} ms", t[t.len() / 2], t[t.len() * 9 / 10]);
+        });
+    };
+
+    println!("inference latency (1024 x [360,512,512,90], upload + forward + download):");
+    run_infer("idle GPU", false);
+    // Background training-like load on another thread; `sync_each` makes it wait after every
+    // phase, so it never has more than one phase of work queued
+    for (rows, sync_each) in [(51200, false), (51200, true), (12800, true)] {
+        stop.store(false, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut m = GpuMlp::from_cpu(&g, &train_cpu);
+                let x = DeviceBuffer::<f32>::from_slice(&g, &vec![0.1f32; rows * 360]);
+                let d = DeviceBuffer::<f32>::from_slice(&g, &vec![1e-4f32; rows * 90]);
+                let mut grads = DeviceBuffer::<f32>::zeros(&g, m.num_params());
+                let mut adam = GpuAdam::new(&g, m.num_params(), 1e-4);
+                let mut sc = Scratch::new(&g);
+                let mut iters = 0u32;
+                let t = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    m.forward(&x, rows);
+                    if sync_each { g.sync(); }
+                    m.backward(&d, &mut grads, false);
+                    if sync_each { g.sync(); }
+                    let n = grads.len();
+                    ops::norm(&g, &mut sc, n, grads.ptr());
+                    adam.step(&g, &mut m.params, &grads);
+                    g.sync();
+                    iters += 1;
+                }
+                println!("    (training thread: {:.1} ms per step)", t.elapsed().as_secs_f32() * 1e3 / iters as f32);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            run_infer(&format!("training {rows} rows, sync each phase {sync_each}"), true);
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+}
+
+/// GEMM throughput at the shapes one training minibatch runs (policy net 360-512-512-90)
+fn bench_kernels(args: &Args) {
+    use rlf_cuda::ops::{self, Layout, Scratch};
+    use rlf_cuda::{DeviceBuffer, Gpu};
+    let rows: usize = args.get("rows", 32768);
+    let g = Gpu::new(0).expect("CUDA GPU");
+    let mut s = Scratch::new(&g);
+    let mut rng = Rng::new(1);
+    let custom: Option<String> = args.0.get("shapes").cloned();
+    let mut shapes: Vec<(&str, Layout, usize, usize, usize)> = vec![
+        ("fwd  L1  X.W^T", Layout::Nt, rows, 512, 360),
+        ("fwd  L2", Layout::Nt, rows, 512, 512),
+        ("fwd  L3", Layout::Nt, rows, 90, 512),
+        ("dX   L3  dZ.W", Layout::Nn, rows, 512, 90),
+        ("dX   L2", Layout::Nn, rows, 512, 512),
+        ("dW   L3  dZ^T.X", Layout::Tn, 90, 512, rows),
+        ("dW   L2", Layout::Tn, 512, 512, rows),
+        ("dW   L1", Layout::Tn, 512, 360, rows),
+    ];
+    // --shapes "nt:512x512x32768,tn:512x512x32768": compare layouts at any shapes
+    if let Some(spec) = &custom {
+        shapes.clear();
+        for item in spec.split(',') {
+            let (l, dims) = item.split_once(':').expect("layout:MxNxK");
+            let d: Vec<usize> = dims.split('x').map(|v| v.parse().expect("number")).collect();
+            let layout = match l {
+                "nt" => Layout::Nt,
+                "nn" => Layout::Nn,
+                "tn" => Layout::Tn,
+                "tt" => Layout::Tt,
+                _ => panic!("layout nt|nn|tn|tt"),
+            };
+            shapes.push(("custom", layout, d[0], d[1], d[2]));
+        }
+    }
+    let (mut total_ms, mut total_flop) = (0.0f32, 0.0f32);
+    for (name, layout, m, n, k) in shapes {
+        let a = DeviceBuffer::from_slice(&g, &(0..m * k).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+        let b = DeviceBuffer::from_slice(&g, &(0..n * k).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+        let c = DeviceBuffer::<f32>::zeros(&g, m * n);
+        let run = |s: &mut Scratch| ops::gemm(&g, s, layout, m, n, k, a.ptr(), b.ptr(), c.ptr(), None, false, Activation::Identity);
+        for _ in 0..3 {
+            run(&mut s);
+        }
+        g.sync();
+        let reps = 50;
+        let t = Instant::now();
+        for _ in 0..reps {
+            run(&mut s);
+        }
+        g.sync();
+        let ms = t.elapsed().as_secs_f32() * 1e3 / reps as f32;
+        let flop = 2.0 * (m * n * k) as f32;
+        total_ms += ms;
+        total_flop += flop;
+        println!("  {name:<18} {layout:?} {m:>6}x{n:>4}x{k:>6}  {ms:>7.3} ms  {:>6.2} TFLOP/s", flop / ms / 1e9);
+    }
+    println!("  total              {total_ms:.3} ms  {:.2} TFLOP/s", total_flop / total_ms / 1e9);
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
@@ -212,6 +491,10 @@ fn main() {
     match cmd.as_str() {
         "sim" => bench_sim(&args),
         "nn" => bench_nn(&args),
+        "env" => bench_env(&args),
+        "gpu" => bench_gpu(&args),
+        "contention" => bench_contention(&args),
+        "kernels" => bench_kernels(&args),
         _ => {
             eprintln!("unknown command {cmd}");
             std::process::exit(2);

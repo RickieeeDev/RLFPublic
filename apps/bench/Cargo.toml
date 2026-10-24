@@ -6,5 +6,7 @@ edition.workspace = true
 [dependencies]
 rlf-common.workspace = true
 rlf-nn.workspace = true
+rlf-env.workspace = true
+rlf-cuda.workspace = true
 rocketsim.workspace = true
 rayon.workspace = true

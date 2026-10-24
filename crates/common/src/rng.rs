@@ -23,6 +23,11 @@ impl Rng {
         Self { s }
     }
 
+    /// The raw generator state (e.g. to continue the same stream on a GPU)
+    pub fn state(&self) -> [u64; 4] {
+        self.s
+    }
+
     /// Independent stream derived from this seed, e.g. one per worker thread.
     pub fn fork(&mut self, stream: u64) -> Self {
         Self::new(self.next_u64() ^ stream.wrapping_mul(0xD1B5_4A32_D192_ED03))

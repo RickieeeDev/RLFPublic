@@ -10,6 +10,9 @@ rust-version = "1.95"
 [workspace.dependencies]
 rlf-common = { path = "crates/common" }
 rlf-nn = { path = "crates/nn" }
+rlf-env = { path = "crates/env" }
+rlf-cuda = { path = "crates/cuda" }
+rlf-ppo = { path = "crates/ppo" }
 rocketsim = "0.3.2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
