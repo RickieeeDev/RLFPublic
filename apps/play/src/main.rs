@@ -2,6 +2,7 @@
 //!
 //!   play [checkpoint_dir] [--mode soccar] [--blue 1] [--orange 1] [--greedy] [--speed 1.0]
 //!        [--tick-skip 8] [--episode-secs 300] [--reload-secs 10] [--meshes collision_meshes]
+//!        [--camera follow1|birds|director|auto1|free]
 //!
 //! Every car is driven by the policy, except a car you take over in the viewer. The policy is
 //! reloaded whenever the checkpoint changes, so you can watch a training run improve live.
@@ -26,6 +27,36 @@ const ACTION_LAUNCH: u8 = 4;
 const GOAL_REPLAY_TICKS: u32 = 120 * 2;
 /// A car you drove goes back to the policy after this many ticks without input
 const HUMAN_HOLD_TICKS: u64 = 120 * 2;
+
+/// Port the stock viewer listens on (and `ArenaVisExt` dials)
+const VIEWER_PORT: u16 = 39201;
+
+/// Starts `rocketsim-viewer` with its settings menu closed (with the menu open, the viewer ignores
+/// the follow keys 1-8) unless one is already listening. `ArenaVisExt` then reuses it.
+fn start_viewer(camera: &str) -> Option<std::process::Child> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], VIEWER_PORT));
+    let listening = || std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
+    if listening() {
+        return None;
+    }
+    let exe = std::env::var_os("ROCKETSIM_VIEWER").unwrap_or_else(|| "rocketsim-viewer".into());
+    let child = std::process::Command::new(&exe)
+        .args([VIEWER_PORT.to_string().as_str(), camera, "--no-menu"])
+        .spawn()
+        .unwrap_or_else(|e| {
+            fail(format!(
+                "could not start rocketsim-viewer: {e}\n  install it with: cargo install --locked rocketsim_viewer --version 0.3.2\n  (or set ROCKETSIM_VIEWER to the viewer executable)"
+            ))
+        });
+    let start = Instant::now();
+    while !listening() {
+        if start.elapsed() > Duration::from_secs(10) {
+            fail("rocketsim-viewer did not start listening within 10 s");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Some(child)
+}
 
 /// Any key or button pressed. Following a car in the viewer also sends (neutral) controls for it,
 /// so only real input takes a car over.
@@ -124,6 +155,7 @@ fn main() {
     let episode_ticks = (args.get::<f32>("episode-secs", 300.0) * 120.0) as u64;
     let reload_every = Duration::from_secs_f32(args.get("reload-secs", 10.0));
     let meshes: String = args.get("meshes", "collision_meshes".to_string());
+    let camera: String = args.get("camera", "follow1".to_string());
     if speed <= 0.0 || tick_skip == 0 {
         fail("--speed and --tick-skip must be positive");
     }
@@ -153,6 +185,8 @@ fn main() {
     arena.reset_to_random_kickoff(Some(rng.next_u64()));
     let info = ModeInfo::new(&arena);
     let mut state = GameState::new(&arena);
+    // The viewer window stays open after this program exits; the next run reuses it
+    let _viewer = start_viewer(&camera);
     if let Err(e) = arena.try_set_vis_enabled(true) {
         fail(format!(
             "could not start or reach rocketsim-viewer: {e}\n  install it with: cargo install --locked rocketsim_viewer --version 0.3.2\n  (or set ROCKETSIM_VIEWER to the viewer executable)"
@@ -162,7 +196,8 @@ fn main() {
     let n_cars = blue + orange;
     println!("rlf play: {mode:?} {blue}v{orange}, {} actions, speed {speed}x", if greedy { "greedy" } else { "sampled" });
     println!("  checkpoint  {} (iteration {}, {:.1}M steps)", args.dir.display(), policy.iteration, policy.total_steps as f64 / 1e6);
-    println!("  viewer      press 1-{n_cars} to follow a car; press any driving key to take it over (back to the policy 2s after you stop)");
+    println!("  viewer      click the viewer window, press 1-{n_cars} to follow a car, 9 director cam, F free cam, Esc settings");
+    println!("              press any driving key to take the followed car over (back to the policy 2s after you stop)");
     println!("              viewer reset = new kickoff, launch = ball up, dribble = ball onto your car");
     println!("  reload      the policy reloads when the checkpoint changes (checked every {:.0}s)", reload_every.as_secs_f32());
 
