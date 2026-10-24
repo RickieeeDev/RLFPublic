@@ -6,7 +6,7 @@ meshes = "collision_meshes"
 checkpoint_dir = "checkpoints/soccar_1v1"
 checkpoint_every = 20     # iterations
 resume = true             # continue from checkpoint_dir if it has a checkpoint
-tick_skip = 1            # physics ticks (120 Hz) per decision
+tick_skip = 6            # physics ticks (120 Hz) per decision
 tui = true                # live dashboard (q = save & quit, s = save now); false = plain lines
 tui_fps = 2               # dashboard redraws per second (lower = more CPU left for the sim)
 
@@ -57,3 +57,4 @@ normalize_obs = true
 scale_rewards = true
 overlap = true            # collect the next rollout while training (policy one update behind)
 pipeline = true           # CPU steps half the arenas while the GPU runs the other half
+cuda_graphs = true        # replay each half-step's inference as one recorded GPU graph

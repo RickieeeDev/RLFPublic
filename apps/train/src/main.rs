@@ -153,6 +153,7 @@ struct Ppo {
     scale_rewards: bool,
     overlap: bool,
     pipeline: bool,
+    cuda_graphs: bool,
 }
 
 impl Default for Ppo {
@@ -177,6 +178,7 @@ impl Default for Ppo {
             scale_rewards: d.scale_rewards,
             overlap: d.overlap,
             pipeline: d.pipeline,
+            cuda_graphs: d.cuda_graphs,
         }
     }
 }
@@ -424,6 +426,7 @@ fn main() {
         normalize_advantages: true,
         overlap: p.overlap,
         pipeline: p.pipeline,
+        cuda_graphs: p.cuda_graphs,
         seed,
     };
     let gpu = Gpu::new(0).unwrap_or_else(|e| fail(format!("CUDA GPU required: {e}")));
@@ -509,6 +512,12 @@ fn main() {
                     Some(ui) => ui.log(format!("checkpoint FAILED: {e}")),
                     None => eprintln!("  checkpoint FAILED: {e}"),
                 },
+            }
+        }
+        for note in &s.notes {
+            match &ui {
+                Some(ui) => ui.log(note.clone()),
+                None => println!("  note: {note}"),
             }
         }
         match &ui {

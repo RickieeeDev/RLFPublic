@@ -13,6 +13,8 @@ const THREADS: u32 = 256;
 /// k-split chunks are multiples of the kernels' flush length, so splitting never changes where
 /// the f32 partial sums are folded into the double word within a chunk
 const KC: usize = 128;
+/// Shortest k for which a GEMM is split over k at all
+const MIN_K_TO_SPLIT: usize = 4096;
 /// Longest k range one GEMM block covers when the k-split path is taken. Measured on an RTX 5070 Ti
 /// for 512- and 1024-wide weight gradients over 25-33k rows: 4096 beats 1024 by 3-7% (fewer
 /// partial sums written and reduced); longer is slower again (too few blocks).
@@ -68,7 +70,11 @@ impl Scratch {
 fn splits_for(gpu: &Gpu, m: usize, n: usize, k: usize, bn: usize) -> usize {
     let blocks = m.div_ceil(BM) * n.div_ceil(bn);
     let target = 8 * gpu.sm_count as usize;
-    if blocks >= target || k < 4 * KC {
+    // With a short k, writing and reducing partial sums costs more than the extra blocks gain
+    // (measured on 2048 x 1024 x 1024, i.e. inference: 1 split runs 1.6x faster than 3), unless
+    // the GPU would otherwise sit mostly idle (thin output layers: 16-32 blocks)
+    let nearly_idle = blocks < (gpu.sm_count as usize).div_ceil(2);
+    if blocks >= target || k < 4 * KC || (k < MIN_K_TO_SPLIT && !nearly_idle) {
         return 1;
     }
     // Also bound each block's share of k, so no block runs long: kernels from other streams
@@ -277,6 +283,24 @@ impl GpuAdam {
         self.t = t;
     }
 
+    /// `step` with gradient clipping folded in: the clip factor and the non-finite gate come from
+    /// `ctl` on the GPU (see `norm_ctl`). On a non-finite gradient the parameters and moments stay
+    /// unchanged, as with the host path; only the step counter still advances.
+    pub fn step_ctl(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>, ctl: DevPtr) {
+        let n = self.m.len();
+        assert_eq!(params.len(), n);
+        assert_eq!(grads.len(), n);
+        self.t += 1;
+        let t = self.t.min(i32::MAX as u64) as i32;
+        let bc1 = 1.0 - self.beta1.powi(t);
+        let bc2_sqrt = (1.0 - self.beta2.powi(t)).sqrt();
+        let step_size = self.lr / bc1;
+        gpu.launch(gpu.k.adam_step_ctl, grid_1d(gpu, n), THREADS, &[
+            Arg::I(n as i32), Arg::P(params.ptr()), Arg::P(grads.ptr()), Arg::P(self.m.ptr()), Arg::P(self.v.ptr()),
+            Arg::F(self.beta1), Arg::F(self.beta2), Arg::F(self.eps), Arg::F(step_size), Arg::F(bc2_sqrt), Arg::P(ctl),
+        ]);
+    }
+
     pub fn step(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>) {
         let n = self.m.len();
         assert_eq!(params.len(), n);
@@ -370,4 +394,47 @@ pub fn sample_actions(gpu: &Gpu, rows: usize, n: usize, logits: DevPtr, rng: Dev
     gpu.launch(gpu.k.sample_actions, (rows.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[
         Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(rng), Arg::P(actions), Arg::P(logp),
     ]);
+}
+
+/// Number of stat floats `ppo_policy_loss_to` writes: (sum, comp) of -min(surr1, surr2), entropy,
+/// approx-KL terms and clipped flags, summed over the minibatch's rows
+pub const POLICY_STATS: usize = 8;
+/// Floats `ppo_value_loss_to` writes: (sum, comp) of (v - target)²
+pub const VALUE_STATS: usize = 2;
+/// Floats `norm_ctl` writes: norm, clip factor, finite gate
+pub const NORM_CTL: usize = 3;
+
+/// `ppo_policy_loss`, leaving the summed stats on the GPU at `out` (POLICY_STATS floats) instead of
+/// waiting for them. The sums are the same as `ppo_policy_loss` computes on the host.
+#[allow(clippy::too_many_arguments)]
+pub fn ppo_policy_loss_to(gpu: &Gpu, s: &mut Scratch, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, old_logp: DevPtr, adv: DevPtr, clip: f32, ent_coef: f32, d_logits: DevPtr, out: DevPtr) {
+    let blocks = rows.div_ceil(THREADS as usize);
+    s.ensure(blocks * 8);
+    let inv_m = 1.0 / rows as f32;
+    gpu.launch(gpu.k.ppo_policy_loss, (blocks as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(old_logp), Arg::P(adv),
+        Arg::F(clip), Arg::F(ent_coef), Arg::F(inv_m), Arg::P(d_logits), Arg::P(s.hi.ptr()),
+    ]);
+    gpu.launch(gpu.k.reduce_block_stats, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::I(4), Arg::P(s.hi.ptr()), Arg::P(out)]);
+}
+
+/// `ppo_value_loss`, leaving the summed squared error on the GPU at `out` (VALUE_STATS floats)
+pub fn ppo_value_loss_to(gpu: &Gpu, s: &mut Scratch, rows: usize, v: DevPtr, target: DevPtr, d_v: DevPtr, out: DevPtr) {
+    let blocks = rows.div_ceil(THREADS as usize);
+    s.ensure(blocks * 2);
+    let inv_m = 1.0 / rows as f32;
+    gpu.launch(gpu.k.ppo_value_loss, (blocks as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::P(v), Arg::P(target), Arg::F(inv_m), Arg::P(d_v), Arg::P(s.hi.ptr()),
+    ]);
+    gpu.launch(gpu.k.reduce_block_stats, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::I(1), Arg::P(s.hi.ptr()), Arg::P(out)]);
+}
+
+/// L2 norm of n values and the gradient-clip control for `GpuAdam::step_ctl`, written to `ctl`
+/// (NORM_CTL floats: norm, clip factor min(1, max_norm / norm), 1 if finite else 0). Same values as
+/// `norm` plus the host-side clip decision, without waiting.
+pub fn norm_ctl(gpu: &Gpu, s: &mut Scratch, n: usize, x: DevPtr, max_norm: f32, ctl: DevPtr) {
+    let blocks = grid_1d(gpu, n).0.min(1024) as usize;
+    s.ensure(blocks);
+    gpu.launch(gpu.k.sumsq_partial, (blocks as u32, 1, 1), THREADS, &[Arg::I(n as i32), Arg::P(x), Arg::P(s.hi.ptr()), Arg::P(s.lo.ptr())]);
+    gpu.launch(gpu.k.norm_clip_ctl, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::P(s.hi.ptr()), Arg::P(s.lo.ptr()), Arg::F(max_norm), Arg::P(ctl)]);
 }

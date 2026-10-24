@@ -289,3 +289,62 @@ fn gemm_fused_epilogue_matches_separate_passes() {
         }
     }
 }
+
+/// The device-side clip + Adam path gives exactly the parameters of the host path
+/// (norm download, host clip decision, scale, Adam), with and without clipping
+#[test]
+fn device_clip_and_adam_match_host_path_bit_for_bit() {
+    let Some(g) = gpu() else { return };
+    let mut rng = Rng::new(31);
+    let n = 250_007;
+    let p0 = rand_vec(&mut rng, n, 1.0);
+    for max_norm in [1e9f32, 0.5] {
+        let (mut pa, mut pb) = (DeviceBuffer::from_slice(&g, &p0), DeviceBuffer::from_slice(&g, &p0));
+        let (mut aa, mut ab) = (GpuAdam::new(&g, n, 3e-4), GpuAdam::new(&g, n, 3e-4));
+        let (mut sa, mut sb) = (Scratch::new(&g), Scratch::new(&g));
+        let ctl = DeviceBuffer::<f32>::zeros(&g, ops::NORM_CTL);
+        for _ in 0..5 {
+            let grads = rand_vec(&mut rng, n, 1.0);
+            // Host path
+            let ga = DeviceBuffer::from_slice(&g, &grads);
+            let norm = ops::norm(&g, &mut sa, n, ga.ptr());
+            if norm > max_norm && norm.is_finite() {
+                ops::scale(&g, n, max_norm / norm, ga.ptr());
+            }
+            aa.step(&g, &mut pa, &ga);
+            // Device path
+            let gb = DeviceBuffer::from_slice(&g, &grads);
+            ops::norm_ctl(&g, &mut sb, n, gb.ptr(), max_norm, ctl.ptr());
+            ab.step_ctl(&g, &mut pb, &gb, ctl.ptr());
+            let c = ctl.to_vec();
+            assert_eq!(c[0].to_bits(), norm.to_bits(), "norm differs");
+        }
+        let (a, b) = (pa.to_vec(), pb.to_vec());
+        let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert_eq!(diff, 0, "max_norm {max_norm}: {diff} params differ");
+    }
+}
+
+/// Loss stats left on the GPU equal the host-summed ones bit for bit
+#[test]
+fn device_loss_stats_match_host_sums() {
+    let Some(g) = gpu() else { return };
+    let mut rng = Rng::new(32);
+    let (rows, n) = (5000, 90);
+    let z = DeviceBuffer::from_slice(&g, &rand_vec(&mut rng, rows * n, 3.0));
+    let act = DeviceBuffer::from_slice(&g, &(0..rows).map(|i| (i * 7 % n) as u32).collect::<Vec<u32>>());
+    let old = DeviceBuffer::from_slice(&g, &rand_vec(&mut rng, rows, 1.0).iter().map(|v| v - 5.0).collect::<Vec<f32>>());
+    let adv = DeviceBuffer::from_slice(&g, &rand_vec(&mut rng, rows, 2.0));
+    let d = DeviceBuffer::<f32>::zeros(&g, rows * n);
+    let mut s = Scratch::new(&g);
+    let host = ops::ppo_policy_loss(&g, &mut s, rows, n, z.ptr(), act.ptr(), old.ptr(), adv.ptr(), 0.2, 0.01, d.ptr());
+    let out = DeviceBuffer::<f32>::zeros(&g, ops::POLICY_STATS);
+    ops::ppo_policy_loss_to(&g, &mut s, rows, n, z.ptr(), act.ptr(), old.ptr(), adv.ptr(), 0.2, 0.01, d.ptr(), out.ptr());
+    let o = out.to_vec();
+    let inv_m = 1.0 / rows as f32;
+    let v = |k: usize| rlf_common::CompSum { sum: o[2 * k], comp: o[2 * k + 1] }.value() * inv_m;
+    assert_eq!(v(0).to_bits(), host.surrogate.to_bits());
+    assert_eq!(v(1).to_bits(), host.entropy.to_bits());
+    assert_eq!(v(2).to_bits(), host.approx_kl.to_bits());
+    assert_eq!(v(3).to_bits(), host.clip_frac.to_bits());
+}

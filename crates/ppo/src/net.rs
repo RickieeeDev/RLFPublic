@@ -68,20 +68,26 @@ impl Net {
         norm
     }
 
-    /// `train_step` with the output gradient already on the GPU
+    /// `train_step` with the output gradient already on the GPU. Returns the gradient norm (waits
+    /// for the GPU); `train_step_to` is the non-waiting form.
     pub fn train_step_dev(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32) -> f32 {
+        let gpu = self.mlp.gpu().clone();
+        let ctl = DeviceBuffer::<f32>::zeros(&gpu, ops::NORM_CTL);
+        self.train_step_to(d_out, max_grad_norm, ctl.ptr());
+        let mut out = [0.0f32; ops::NORM_CTL];
+        ctl.download(&mut out);
+        out[0]
+    }
+
+    /// Backward, clip and Adam step without waiting for the GPU: the gradient norm, clip factor
+    /// and finite gate are written to `ctl` (ops::NORM_CTL floats) and used there by the update
+    pub fn train_step_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr) {
         assert!(d_out.len() >= self.batch * self.out_dim());
         let gpu = self.mlp.gpu().clone();
         self.mlp.backward(d_out, &mut self.grads, false);
         let n = self.grads.len();
-        let norm = ops::norm(&gpu, &mut self.scratch, n, self.grads.ptr());
-        if norm > max_grad_norm && norm.is_finite() {
-            ops::scale(&gpu, n, max_grad_norm / norm, self.grads.ptr());
-        }
-        if norm.is_finite() {
-            self.adam.step(&gpu, &mut self.mlp.params, &self.grads);
-        }
-        norm
+        ops::norm_ctl(&gpu, &mut self.scratch, n, self.grads.ptr(), max_grad_norm, ctl);
+        self.adam.step_ctl(&gpu, &mut self.mlp.params, &self.grads, ctl);
     }
 
     /// Copy of the current parameters as a CPU network

@@ -49,6 +49,8 @@ pub struct PpoConfig {
     /// Split the envs in two halves and step one on the CPU while the GPU runs the other's
     /// inference (if the env supports partial stepping)
     pub pipeline: bool,
+    /// Replay each half-step's inference as a recorded CUDA graph (one submission instead of ~14)
+    pub cuda_graphs: bool,
     pub seed: u64,
 }
 
@@ -74,6 +76,7 @@ impl Default for PpoConfig {
             normalize_advantages: true,
             overlap: true,
             pipeline: true,
+            cuda_graphs: true,
             seed: 0,
         }
     }
@@ -109,6 +112,8 @@ pub struct IterStats {
     pub value_grad_norm: f32,
     pub epochs_run: usize,
     pub reward_components: Vec<(String, f32)>,
+    /// One-off messages from this iteration (e.g. a feature that had to be switched off)
+    pub notes: Vec<String>,
 }
 
 fn build_mlp(input: usize, hidden: &[usize], output: usize, act: Activation, out_gain: f32, rng: &mut Rng) -> Mlp {
@@ -119,6 +124,10 @@ fn build_mlp(input: usize, hidden: &[usize], output: usize, act: Activation, out
     init::init_orthogonal(&mut mlp, 2f32.sqrt(), out_gain, rng);
     mlp
 }
+
+/// Rows per batched value forward over a finished rollout (bounds the activation memory: 4 x 1024
+/// hidden at 16k rows is ~400 MB)
+const VALUE_CHUNK: usize = 16384;
 
 /// The GPU side of a rollout: normalized observations, actions, log-probabilities and values,
 /// written by the collector's kernels and read directly by the learner (never copied to the host)
@@ -166,6 +175,16 @@ pub struct Collector<E: VecEnv> {
     /// One per half: a half's actions arrive while the other half's are still being used
     actions_host: [HostBuffer<u32>; 2],
     pipeline: bool,
+    /// CUDA graph path: inference writes to these fixed staging buffers (a graph's addresses are
+    /// fixed), and three small device copies move the results into the rollout slot of step t
+    use_graphs: bool,
+    obs_stage: DeviceBuffer<f32>,
+    act_stage: DeviceBuffer<u32>,
+    logp_stage: DeviceBuffer<f32>,
+    /// (start, len, slot) of each half: ran once (buffers sized), and its recorded graph
+    warmed: Vec<(usize, usize, usize)>,
+    graphs: Vec<((usize, usize, usize), rlf_cuda::GraphExec)>,
+    pub notes: Vec<String>,
     raw_dev: DeviceBuffer<f32>,
     mean_dev: DeviceBuffer<f32>,
     inv_dev: DeviceBuffer<f32>,
@@ -216,12 +235,41 @@ impl<E: VecEnv> Collector<E> {
         }
     }
 
-    /// Queues the GPU work of step `t` for agents `start..start + len` (normalize into the GPU
-    /// rollout, policy, sampling, value, download of the actions into staging buffer `slot`)
-    /// without waiting
-    fn launch(&mut self, g: &mut RolloutGpu, t: usize, start: usize, len: usize, slot: usize) {
-        let (n, d, na) = (self.env.num_agents(), self.env.obs_dim(), self.env.num_actions());
+    /// Queues one half-step's inference for agents `start..start + len`: uploads, normalization
+    /// into `obs_out`, policy, sampling into `act_out` / `logp_out`, and the download of the
+    /// actions into staging buffer `slot`. Never waits, so it can be recorded as a CUDA graph.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue(&mut self, start: usize, len: usize, slot: usize, obs_out: rlf_cuda::DevPtr, act_out: rlf_cuda::DevPtr, logp_out: rlf_cuda::DevPtr) {
+        let (d, na) = (self.env.obs_dim(), self.env.num_actions());
         let gpu = self.gpu.clone();
+        let clip = self.obs_norm.as_ref().map_or(f32::INFINITY, |o| o.clip);
+        Self::stage(&mut self.raw_dev, &self.raw_host, len * d);
+        Self::stage(&mut self.mean_dev, &self.mean_host, d);
+        Self::stage(&mut self.inv_dev, &self.inv_host, d);
+        rlf_cuda::ops::normalize_obs(&gpu, len, d, self.raw_dev.ptr(), self.mean_dev.ptr(), self.inv_dev.ptr(), clip, obs_out);
+        let logits = self.policy.mlp.forward_from(obs_out, len).ptr();
+        rlf_cuda::ops::sample_actions(&gpu, len, na, logits, self.rng_dev.at(start * 8), act_out, logp_out);
+        let dst = &mut self.actions_host[slot];
+        if dst.is_pinned() {
+            // SAFETY: act_out holds len actions; the staging buffer is only read after the next `wait`
+            unsafe { dst.fill_from_device_async(&gpu, act_out, len) };
+        } else {
+            let mut tmp = vec![0u32; len];
+            let mut b = DeviceBuffer::<u32>::zeros(&gpu, len);
+            b.copy_from_ptr_pub(act_out, len);
+            b.download(&mut tmp);
+            dst[..len].copy_from_slice(&tmp);
+        }
+    }
+
+    /// Graphs need every staging buffer pinned (the non-pinned fallbacks wait for the GPU)
+    fn graphs_possible(&self) -> bool {
+        self.raw_host.is_pinned() && self.mean_host.is_pinned() && self.inv_host.is_pinned() && self.actions_host.iter().all(|b| b.is_pinned())
+    }
+
+    /// Queues the GPU work of step `t` for agents `start..start + len` without waiting
+    fn launch(&mut self, g: &mut RolloutGpu, t: usize, start: usize, len: usize, slot: usize) {
+        let (n, d) = (self.env.num_agents(), self.env.obs_dim());
         let tn = Instant::now();
         let raw = &self.buf.obs[start * d..(start + len) * d];
         if let Some(norm) = &mut self.obs_norm {
@@ -234,23 +282,37 @@ impl<E: VecEnv> Collector<E> {
         self.raw_host[..len * d].par_chunks_mut(1 << 16).zip(raw.par_chunks(1 << 16)).for_each(|(dst, src)| dst.copy_from_slice(src));
         self.norm_secs += tn.elapsed().as_secs_f32();
 
-        let clip = self.obs_norm.as_ref().map_or(f32::INFINITY, |o| o.clip);
         let o = t * n + start;
-        Self::stage(&mut self.raw_dev, &self.raw_host, len * d);
-        Self::stage(&mut self.mean_dev, &self.mean_host, d);
-        Self::stage(&mut self.inv_dev, &self.inv_host, d);
-        let obs_t = g.obs.at(o * d);
-        rlf_cuda::ops::normalize_obs(&gpu, len, d, self.raw_dev.ptr(), self.mean_dev.ptr(), self.inv_dev.ptr(), clip, obs_t);
-        let logits = self.policy.mlp.forward_from(obs_t, len).ptr();
-        rlf_cuda::ops::sample_actions(&gpu, len, na, logits, self.rng_dev.at(start * 8), g.actions.at(o), g.logp.at(o));
-        self.value.mlp.forward_from(obs_t, len).copy_into(&mut g.values, o, len);
-        let dst = &mut self.actions_host[slot];
-        if dst.is_pinned() {
-            // SAFETY: the staging buffer is only read after the next `wait`
-            unsafe { g.actions.download_async_at(o, dst, len) };
-        } else {
-            g.actions.download_at(o, &mut dst[..len]);
+        if !(self.use_graphs && self.graphs_possible()) {
+            self.enqueue(start, len, slot, g.obs.at(o * d), g.actions.at(o), g.logp.at(o));
+            return;
         }
+        let key = (start, len, slot);
+        let (os, acs, ls) = (self.obs_stage.ptr(), self.act_stage.ptr(), self.logp_stage.ptr());
+        if let Some(k) = self.graphs.iter().position(|(gk, _)| *gk == key) {
+            self.graphs[k].1.launch();
+        } else if self.warmed.contains(&key) {
+            // Second time this half runs: every buffer has its size now, so record it
+            let gpu = self.gpu.clone();
+            match gpu.capture(|| self.enqueue(start, len, slot, os, acs, ls)) {
+                Ok(graph) => {
+                    graph.launch();
+                    self.graphs.push((key, graph));
+                }
+                Err(e) => {
+                    // Nothing recorded ran: run it normally, and stay on the normal path from now on
+                    self.notes.push(format!("CUDA graphs disabled ({e}), using normal launches"));
+                    self.use_graphs = false;
+                    self.enqueue(start, len, slot, os, acs, ls);
+                }
+            }
+        } else {
+            self.enqueue(start, len, slot, os, acs, ls);
+            self.warmed.push(key);
+        }
+        self.obs_stage.copy_into(&mut g.obs, o * d, len * d);
+        self.act_stage.copy_into(&mut g.actions, o, len);
+        self.logp_stage.copy_into(&mut g.logp, o, len);
     }
 
     /// Waits for the queued GPU work (one wait per launch: on Windows (WDDM) each wait while
@@ -345,6 +407,17 @@ impl<E: VecEnv> Collector<E> {
         }
         self.infer_secs = self.norm_secs + self.gpu_secs;
 
+        // Values for GAE: one batched pass over the whole rollout after collecting it, instead of a
+        // small forward every step (the parameters do not change during a collection, so the
+        // values are the same, and large batches run the GEMMs about twice as efficiently)
+        let d = self.env.obs_dim();
+        let total = r.steps * n;
+        let mut start = 0;
+        while start < total {
+            let rows = VALUE_CHUNK.min(total - start);
+            self.value.mlp.forward_from(g.obs.at(start * d), rows).copy_into(&mut g.values, start, rows);
+            start += rows;
+        }
         g.values.download(&mut r.values);
         let raw = std::mem::take(&mut self.buf.obs);
         let last = self.values_of_raw(&raw, n);
@@ -370,8 +443,14 @@ struct LearnerBuffers {
     mb_ret: DeviceBuffer<f32>,
     d_logits: DeviceBuffer<f32>,
     d_v: DeviceBuffer<f32>,
+    /// Per-minibatch stats written by the GPU during an epoch, downloaded once at its end
+    stats: DeviceBuffer<f32>,
     scratch: Scratch,
 }
+
+/// Floats per minibatch in `LearnerBuffers::stats`: policy loss sums, policy norm control,
+/// value loss sums, value norm control
+const SLOT: usize = gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS + gops::NORM_CTL;
 
 /// Owns the trainable networks and runs the PPO updates. The whole update runs on the GPU:
 /// minibatches are gathered from the GPU rollout and the losses computed by kernels; only the
@@ -408,6 +487,10 @@ impl Learner {
             self.order = (0..total as u32).collect();
         }
 
+        let batches_per_epoch = total.div_ceil(mb);
+        dv.stats.ensure(batches_per_epoch * SLOT);
+        let mut host_stats = vec![0.0f32; batches_per_epoch * SLOT];
+
         let mut sums = [CompSum::default(); 7];
         let mut batches = 0u32;
         for epoch in 0..self.cfg.epochs {
@@ -415,9 +498,12 @@ impl Learner {
             dv.order.upload(&self.order);
             let mut epoch_kl = CompSum::default();
             let mut epoch_batches = 0u32;
+            let mut sizes = Vec::with_capacity(batches_per_epoch);
             let mut start = 0;
             while start < total {
                 let m = mb.min(total - start);
+                let slot = sizes.len() * SLOT;
+                sizes.push(m);
                 let idx = dv.order.at(start);
                 gops::gather_rows(&gpu, m, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
                 gops::gather_rows(&gpu, m, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
@@ -425,24 +511,40 @@ impl Learner {
                 gops::gather_rows(&gpu, m, 1, idx, dv.adv.ptr(), dv.mb_adv.ptr());
                 gops::gather_rows(&gpu, m, 1, idx, dv.ret.ptr(), dv.mb_ret.ptr());
 
+                // Nothing in a minibatch waits for the GPU: losses, norms and clip factors stay on it
+                let (p_stats, p_ctl) = (dv.stats.at(slot), dv.stats.at(slot + gops::POLICY_STATS));
+                let (v_stats, v_ctl) = (dv.stats.at(slot + gops::POLICY_STATS + gops::NORM_CTL), dv.stats.at(slot + gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS));
                 let logits = self.policy.forward_dev(&dv.mb_obs, m).ptr();
-                let ps = gops::ppo_policy_loss(
-                    &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(),
+                gops::ppo_policy_loss_to(
+                    &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
                 );
-                let pg = self.policy.train_step_dev(&dv.d_logits, self.cfg.max_grad_norm);
+                self.policy.train_step_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl);
 
                 let v = self.value.forward_dev(&dv.mb_obs, m).ptr();
-                let vl = gops::ppo_value_loss(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr());
-                let vg = self.value.train_step_dev(&dv.d_v, self.cfg.max_grad_norm);
+                gops::ppo_value_loss_to(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr(), v_stats);
+                self.value.train_step_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl);
+                start += m;
+            }
 
-                let loss = ps.surrogate - self.cfg.ent_coef * ps.entropy;
-                for (s, x) in sums.iter_mut().zip([loss, ps.entropy, ps.approx_kl, ps.clip_frac, vl, pg, vg]) {
+            // One wait per epoch: the minibatch stats (also needed for the KL early stop)
+            let n_stats = sizes.len() * SLOT;
+            dv.stats.download(&mut host_stats[..n_stats]);
+            for (j, &m) in sizes.iter().enumerate() {
+                let st = &host_stats[j * SLOT..(j + 1) * SLOT];
+                let inv_m = 1.0 / m as f32;
+                let sum = |k: usize| CompSum { sum: st[2 * k], comp: st[2 * k + 1] }.value();
+                let (surrogate, entropy, approx_kl, clip_frac) = (sum(0) * inv_m, sum(1) * inv_m, sum(2) * inv_m, sum(3) * inv_m);
+                let pg = st[gops::POLICY_STATS];
+                let vo = gops::POLICY_STATS + gops::NORM_CTL;
+                let vl = 0.5 * CompSum { sum: st[vo], comp: st[vo + 1] }.value() * inv_m;
+                let vg = st[vo + gops::VALUE_STATS];
+                let loss = surrogate - self.cfg.ent_coef * entropy;
+                for (s, x) in sums.iter_mut().zip([loss, entropy, approx_kl, clip_frac, vl, pg, vg]) {
                     s.add(x);
                 }
-                epoch_kl.add(ps.approx_kl);
+                epoch_kl.add(approx_kl);
                 batches += 1;
                 epoch_batches += 1;
-                start += m;
             }
             stats.epochs_run = epoch + 1;
             if let Some(target) = self.cfg.target_kl {
@@ -498,6 +600,13 @@ impl<E: VecEnv + Send> Trainer<E> {
             inv_host: HostBuffer::new(Some(gpu), d),
             actions_host: [HostBuffer::new(Some(gpu), n), HostBuffer::new(Some(gpu), n)],
             pipeline: cfg.pipeline,
+            use_graphs: cfg.cuda_graphs,
+            obs_stage: DeviceBuffer::zeros(gpu, n * d),
+            act_stage: DeviceBuffer::zeros(gpu, n),
+            logp_stage: DeviceBuffer::zeros(gpu, n),
+            warmed: Vec::new(),
+            graphs: Vec::new(),
+            notes: Vec::new(),
             raw_dev: DeviceBuffer::zeros(gpu, n * d),
             mean_dev: DeviceBuffer::zeros(gpu, d),
             inv_dev: DeviceBuffer::zeros(gpu, d),
@@ -531,6 +640,7 @@ impl<E: VecEnv + Send> Trainer<E> {
                 mb_ret: z(),
                 d_logits: z(),
                 d_v: z(),
+                stats: z(),
                 scratch: Scratch::new(gpu),
             },
         };
@@ -573,10 +683,13 @@ impl<E: VecEnv + Send> Trainer<E> {
             let (collector, learner) = (&mut self.collector, &mut self.learner);
             let (collect_secs, train_secs) = std::thread::scope(|s| {
                 let worker = s.spawn(|| {
-                    // Inference is latency-bound (one small batch per env step): schedule it ahead of training
+                    // Inference is latency-bound (one small batch per env step): schedule it ahead of
+                    // training, and keep training's GPU queue short only while it runs
                     rlf_cuda::use_high_priority_streams();
+                    rlf_cuda::set_latency_work_active(true);
                     let tc = Instant::now();
                     collector.collect(&mut nr, &mut ng);
+                    rlf_cuda::set_latency_work_active(false);
                     tc.elapsed().as_secs_f32()
                 });
                 let tt = Instant::now();
@@ -614,6 +727,7 @@ impl<E: VecEnv + Send> Trainer<E> {
         stats.iter_secs = t0.elapsed().as_secs_f32();
         Self::episode_stats(&episodes_of_current, &mut stats);
         stats.reward_components = self.collector.env.reward_stats();
+        stats.notes = std::mem::take(&mut self.collector.notes);
         stats
     }
 

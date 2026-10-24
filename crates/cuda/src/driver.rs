@@ -35,6 +35,12 @@ unsafe extern "C" {
     fn cuCtxGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CuResult;
     fn cuStreamDestroy_v2(stream: CuStream) -> CuResult;
     fn cuStreamSynchronize(stream: CuStream) -> CuResult;
+    fn cuStreamBeginCapture_v2(stream: CuStream, mode: c_int) -> CuResult;
+    fn cuStreamEndCapture(stream: CuStream, graph: *mut *mut c_void) -> CuResult;
+    fn cuGraphInstantiateWithFlags(exec: *mut *mut c_void, graph: *mut c_void, flags: u64) -> CuResult;
+    fn cuGraphLaunch(exec: *mut c_void, stream: CuStream) -> CuResult;
+    fn cuGraphExecDestroy(exec: *mut c_void) -> CuResult;
+    fn cuGraphDestroy(graph: *mut c_void) -> CuResult;
     fn cuModuleLoadData(module: *mut CuModule, image: *const c_void) -> CuResult;
     fn cuModuleUnload(module: CuModule) -> CuResult;
     fn cuModuleGetFunction(f: *mut CuFunction, module: CuModule, name: *const c_char) -> CuResult;
@@ -113,7 +119,7 @@ macro_rules! kernels {
 
 kernels!(
     gemm_nt, gemm_nn, gemm_tn, gemm_tt, gemm_nt_w, gemm_nn_w, gemm_tn_w, gemm_tt_w, gemm_reduce, act_backward, adam_step, scale, col_sums_partial, col_sums_final, sumsq_partial, gather_rows,
-    ppo_policy_loss, ppo_value_loss, normalize_obs, sample_actions,
+    ppo_policy_loss, ppo_value_loss, normalize_obs, sample_actions, reduce_block_stats, norm_clip_ctl, adam_step_ctl,
 );
 
 /// This thread's stream per Gpu instance. On thread exit, streams of a Gpu that still exists are
@@ -146,8 +152,17 @@ pub fn set_fine_grained_submission(on: bool) {
     FINE_GRAINED.set(on);
 }
 
+/// Set while latency-sensitive work (rollout inference) runs on another thread. Fine-grained
+/// submission only waits while this is set: once collection is done for the iteration, training
+/// submits at full speed.
+static LATENCY_WORK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_latency_work_active(on: bool) {
+    LATENCY_WORK_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn fine_grained_submission() -> bool {
-    FINE_GRAINED.get()
+    FINE_GRAINED.get() && LATENCY_WORK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Streams this thread creates from now on get the GPU's highest scheduling priority, so its
@@ -248,6 +263,30 @@ impl Gpu {
                 cuStreamDestroy_v2(s);
             }
         }
+    }
+
+    /// Records the GPU work `f` queues on this thread's stream into a CUDA graph instead of running
+    /// it. Launching the graph later replays the same kernels and copies with the same arguments
+    /// (addresses included) in one submission, which saves the per-call launch overhead.
+    ///
+    /// `f` must not wait for the GPU (no blocking upload/download, no sync) and must not allocate
+    /// device memory; run the work once normally first so every buffer already has its size.
+    pub fn capture(self: &Arc<Self>, f: impl FnOnce()) -> Result<GraphExec, CudaError> {
+        // Thread-local mode: other threads (the learner) keep working normally during the capture
+        const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+        let stream = self.stream();
+        // SAFETY: the stream belongs to this thread; capture ends below on every path
+        check(unsafe { cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) }, "cuStreamBeginCapture")?;
+        f();
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: ends the capture begun above
+        check(unsafe { cuStreamEndCapture(stream, &mut graph) }, "cuStreamEndCapture")?;
+        let mut exec = std::ptr::null_mut();
+        // SAFETY: graph is the valid captured graph; the executable copy no longer needs it
+        let r = check(unsafe { cuGraphInstantiateWithFlags(&mut exec, graph, 0) }, "cuGraphInstantiate");
+        unsafe { cuGraphDestroy(graph) };
+        r?;
+        Ok(GraphExec { gpu: self.clone(), exec })
     }
 
     /// Waits until all work this thread has queued is done
@@ -415,6 +454,11 @@ impl<T: Copy> DeviceBuffer<T> {
         must(unsafe { cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut c_void, self.ptr + (offset * 4) as u64, count * 4, stream) }, "cuMemcpyDtoHAsync");
     }
 
+    /// Copies `count` values from device address `src` into the start of this buffer
+    pub fn copy_from_ptr_pub(&mut self, src: DevPtr, count: usize) {
+        self.copy_from_ptr(src, count);
+    }
+
     /// Copies `count` values from the start of this buffer to element `offset` of `dst`
     pub fn copy_into(&self, dst: &mut DeviceBuffer<T>, offset: usize, count: usize) {
         assert!(count <= self.len && offset + count <= dst.len);
@@ -550,6 +594,23 @@ impl<T: Copy> HostBuffer<T> {
     pub fn is_pinned(&self) -> bool {
         self.pinned
     }
+
+    /// Starts copying `count` values from device address `src` into the start of this pinned
+    /// buffer, without waiting (also recordable into a CUDA graph).
+    ///
+    /// # Safety
+    /// `src` must hold `count` values, and this buffer must not be read, written or dropped until
+    /// the thread has synchronized.
+    pub unsafe fn fill_from_device_async(&mut self, gpu: &Gpu, src: DevPtr, count: usize) {
+        assert!(self.pinned, "fill_from_device_async needs pinned memory");
+        assert!(count <= self.len);
+        if count == 0 {
+            return;
+        }
+        let stream = gpu.stream();
+        // SAFETY: bounds of this buffer checked; the caller guarantees the source and the wait
+        must(unsafe { cuMemcpyDtoHAsync_v2(self.ptr as *mut c_void, src, count * std::mem::size_of::<T>(), stream) }, "cuMemcpyDtoHAsync");
+    }
 }
 
 impl<T: Copy> std::ops::Deref for HostBuffer<T> {
@@ -585,5 +646,31 @@ impl<T: Copy> Drop for HostBuffer<T> {
             // (uploads and downloads complete before returning)
             unsafe { cuMemFreeHost(self.ptr as *mut c_void) };
         }
+    }
+}
+
+/// An instantiated CUDA graph (see `Gpu::capture`)
+pub struct GraphExec {
+    gpu: Arc<Gpu>,
+    exec: *mut c_void,
+}
+
+// SAFETY: a graph executable may be launched from any thread; we only launch it from one at a time
+unsafe impl Send for GraphExec {}
+
+impl GraphExec {
+    /// Queues the recorded work on this thread's stream (does not wait)
+    pub fn launch(&self) {
+        let stream = self.gpu.stream();
+        // SAFETY: exec is a live instantiated graph of this context
+        must(unsafe { cuGraphLaunch(self.exec, stream) }, "cuGraphLaunch");
+    }
+}
+
+impl Drop for GraphExec {
+    fn drop(&mut self) {
+        self.gpu.sync();
+        // SAFETY: destroyed exactly once, after this thread's queued launches finished
+        unsafe { cuGraphExecDestroy(self.exec) };
     }
 }

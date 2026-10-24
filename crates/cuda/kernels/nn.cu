@@ -603,3 +603,47 @@ extern "C" __global__ void sample_actions(int rows, int n, const float *logits, 
     actions[i] = (uint32_t)pick;
     logp[i] = __fsub_rn(z[pick], lse);
 }
+
+// ---- device-side training control (no host round trips per minibatch) ----
+
+// Sums NS double-word block partials (layout [blocks][NS][2], as written by block_stats) in block
+// order into out[NS][2]: the same order as the host's CompSum loop, so identical results
+extern "C" __global__ void reduce_block_stats(int blocks, int ns, const float *part, float *out) {
+    int k = threadIdx.x;
+    if (k >= ns) return;
+    float h = 0.0f, l = 0.0f;
+    for (int b = 0; b < blocks; b++) dw_add_dw(h, l, part[((size_t)b * ns + k) * 2], part[((size_t)b * ns + k) * 2 + 1]);
+    out[k * 2] = h;
+    out[k * 2 + 1] = l;
+}
+
+// From the sumsq_partial double-words: ctl = [norm, clip factor, 1 if finite else 0]. Same order and
+// operations as the host path (CompSum over blocks, sqrt, max / norm), so identical results.
+extern "C" __global__ void norm_clip_ctl(int blocks, const float *hi, const float *lo, float max_norm, float *ctl) {
+    if (threadIdx.x != 0) return;
+    float h = 0.0f, l = 0.0f;
+    for (int b = 0; b < blocks; b++) dw_add_dw(h, l, hi[b], lo[b]);
+    float norm = __fsqrt_rn(__fadd_rn(h, l));
+    bool finite = isfinite(norm);
+    ctl[0] = norm;
+    ctl[1] = (finite && norm > max_norm) ? __fdiv_rn(max_norm, norm) : 1.0f;
+    ctl[2] = finite ? 1.0f : 0.0f;
+}
+
+// adam_step with the gradient clip factor and the non-finite gate read from ctl (see norm_clip_ctl).
+// g * factor is the same rounding as the separate scale pass did, so identical results.
+extern "C" __global__ void adam_step_ctl(int n, float *p, const float *g, float *m, float *v, float b1, float b2, float eps, float step_size, float bc2_sqrt,
+                                         const float *ctl) {
+    if (ctl[2] == 0.0f) return;
+    const float f = ctl[1];
+    const float one_m_b1 = __fsub_rn(1.0f, b1), one_m_b2 = __fsub_rn(1.0f, b2);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float gi = f == 1.0f ? g[i] : __fmul_rn(g[i], f);
+        float mi = fmaf(one_m_b1, __fsub_rn(gi, m[i]), m[i]);
+        float vi = fmaf(one_m_b2, __fsub_rn(__fmul_rn(gi, gi), v[i]), v[i]);
+        m[i] = mi;
+        v[i] = vi;
+        float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(vi), bc2_sqrt), eps);
+        p[i] = __fsub_rn(p[i], __fdiv_rn(__fmul_rn(step_size, mi), denom));
+    }
+}

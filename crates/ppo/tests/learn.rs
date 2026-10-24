@@ -84,3 +84,26 @@ fn checkpoint_roundtrip_restores_policy_exactly() {
     assert!(pa.params().iter().zip(pb.params()).all(|(x, y)| x.to_bits() == y.to_bits()));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Replaying collection as CUDA graphs gives exactly the same training as normal launches
+#[test]
+fn cuda_graphs_do_not_change_results() {
+    let gpu = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+    };
+    let run = |graphs: bool| {
+        let mut t = Trainer::new(CartPole::new(64, 7), PpoConfig { cuda_graphs: graphs, overlap: true, pipeline: true, ..config(7) }, &gpu);
+        let mut notes = Vec::new();
+        for _ in 0..6 {
+            notes.extend(t.iterate().notes);
+        }
+        (t.learner.policy.to_cpu(), t.learner.value.to_cpu(), notes)
+    };
+    let (pa, va, na) = run(true);
+    let (pb, vb, _) = run(false);
+    assert!(na.is_empty(), "graphs were disabled: {na:?}");
+    let same = |a: &rlf_nn::Mlp, b: &rlf_nn::Mlp| a.params().iter().zip(b.params()).all(|(x, y)| x.to_bits() == y.to_bits());
+    assert!(same(&pa, &pb), "policy differs with CUDA graphs");
+    assert!(same(&va, &vb), "value net differs with CUDA graphs");
+}
