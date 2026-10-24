@@ -18,8 +18,9 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    #[serde(default)]
-    seed: u64,
+    /// -1 (the default) = a fresh random seed every run; 0 or more = fixed, reproducible run
+    #[serde(default = "random_seed_marker")]
+    seed: i64,
     #[serde(default = "default_meshes")]
     meshes: String,
     checkpoint_dir: String,
@@ -38,6 +39,10 @@ struct Config {
     rewards: Rewards,
     #[serde(default)]
     ppo: Ppo,
+}
+
+fn random_seed_marker() -> i64 {
+    -1
 }
 
 fn default_meshes() -> String {
@@ -164,6 +169,15 @@ impl Default for Ppo {
     }
 }
 
+/// A seed from the OS's randomness (std seeds its hasher keys from it), in 0..=i64::MAX so the
+/// printed value can be written back into the config (TOML integers are signed 64-bit)
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.finish() >> 1
+}
+
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1);
@@ -224,41 +238,61 @@ fn speeds(s: &IterStats) -> (f32, f32, f32) {
     (per(s.collect_secs), per(s.train_secs), per(s.iter_secs))
 }
 
-/// One compact block per iteration: speed, games, learning (and reward parts when given)
-fn report(s: &IterStats, tick_skip: u32, max_epochs: usize, elapsed: f32, rewards: bool) -> String {
-    let (collect, consume, overall) = speeds(s);
-    let limit = if s.collect_secs >= s.train_secs { "collection" } else { "training" };
-    let mut out = format!("-- it {} -- {} steps -- {} sps -- {} --\n", s.iteration, si(s.total_steps as f32), si(overall), hms(elapsed));
-    out += &format!(
-        "  speed     collect {:>5} sps ({:.2}s: env {:.2}s, nn {:.2}s)  consume {:>5} sps ({:.2}s)  overall {:>5} sps ({:.2}s, {limit}-bound)\n",
-        si(collect),
-        s.collect_secs,
-        s.collect_env_secs,
-        s.collect_infer_secs,
-        si(consume),
-        s.train_secs,
-        si(overall),
-        s.iter_secs
+/// Iterations between table headers
+const HEADER_EVERY: u64 = 20;
+/// Iterations per summary line
+const SUMMARY_EVERY: u64 = 10;
+
+fn table_header() -> String {
+    let cols = format!(
+        "{:>6}  {:>7}  {:>6}  {:>7}  {:>6}  {:>7}  {:>7}  {:>6}  {:>5}  {:>6}  {:>5}",
+        "iter", "steps", "sps", "ep len", "goals", "blue", "entropy", "kl", "clip", "v loss", "expl"
     );
+    format!("\n{cols}\n{}", "-".repeat(cols.len()))
+}
+
+/// One aligned row per iteration
+fn table_row(s: &IterStats, tick_skip: u32, saved: bool) -> String {
+    let (_, _, overall) = speeds(s);
     let length = s.mean_episode_length.map_or("-".into(), |l| format!("{:.1}s", l * tick_skip as f32 / 120.0));
+    let goals = if s.episodes == 0 { "-".to_string() } else { format!("{}-{}", s.goals_blue, s.goals_orange) };
     let blue = s.mean_blue_return.map_or("-".into(), |r| format!("{r:+.2}"));
-    out += &format!(
-        "  games     {} episodes, {} long, goals {}-{} (blue-orange), blue return {}\n",
-        s.episodes, length, s.goals_blue, s.goals_orange, blue
-    );
-    out += &format!(
-        "  learning  entropy {:.3}  kl {:.4}  clip {:.1}%  value loss {:.3}  explained {:.2}  epochs {}/{}",
+    format!(
+        "{:>6}  {:>7}  {:>6}  {:>7}  {:>6}  {:>7}  {:>7.3}  {:>6.4}  {:>4.1}%  {:>6.3}  {:>5.2}{}",
+        s.iteration,
+        si(s.total_steps as f32),
+        si(overall),
+        length,
+        goals,
+        blue,
         s.policy.entropy,
         s.policy.approx_kl,
         s.policy.clip_frac * 100.0,
         s.value_loss,
         s.explained_variance,
-        s.epochs_run,
-        max_epochs
+        if saved { "  saved" } else { "" }
+    )
+}
+
+/// Averages over the last iterations: speeds, what limits them, elapsed time, reward parts
+fn summary(window: &[IterStats], elapsed: f32, total_steps: u64) -> String {
+    let steps: f32 = window.iter().map(|s| s.steps as f32).sum();
+    let sum = |f: fn(&IterStats) -> f32| window.iter().map(f).sum::<f32>();
+    let (iter_t, collect_t, train_t) = (sum(|s| s.iter_secs), sum(|s| s.collect_secs), sum(|s| s.train_secs));
+    let overall = steps / iter_t;
+    let limit = if collect_t >= train_t { "collection" } else { "training" };
+    let to_next_b = ((total_steps / 1_000_000_000 + 1) * 1_000_000_000 - total_steps) as f32 / overall;
+    let mut out = format!(
+        "  >> {} sps (collect {}, train {}, {limit}-bound) | {} elapsed | next 1B steps in {}",
+        si(overall),
+        si(steps / collect_t),
+        si(steps / train_t),
+        hms(elapsed),
+        hms(to_next_b)
     );
-    if rewards && !s.reward_components.is_empty() {
-        let parts: Vec<String> = s.reward_components.iter().map(|(n, v)| format!("{n} {v:+.4}")).collect();
-        out += &format!("\n  rewards   {}  (mean per step, unweighted)", parts.join("  "));
+    if let Some(last) = window.last().filter(|s| !s.reward_components.is_empty()) {
+        let parts: Vec<String> = last.reward_components.iter().map(|(n, v)| format!("{n} {v:+.4}")).collect();
+        out += &format!("\n  >> rewards per step: {}", parts.join("  "));
     }
     out
 }
@@ -350,7 +384,12 @@ fn main() {
         ],
         setter: Box::new(WeightedSetter::new(setters)),
     };
-    let pool = EnvPool::new(&configs, components, &cfg.meshes, cfg.seed).unwrap_or_else(|e| fail(e));
+    let (seed, seed_kind) = match cfg.seed {
+        -1 => (random_seed(), "random"),
+        s if s >= 0 => (s as u64, "fixed"),
+        s => fail(format!("seed must be -1 (random) or 0 or more, got {s}")),
+    };
+    let pool = EnvPool::new(&configs, components, &cfg.meshes, seed).unwrap_or_else(|e| fail(e));
 
     let p = &cfg.ppo;
     let ppo = PpoConfig {
@@ -373,11 +412,12 @@ fn main() {
         normalize_advantages: true,
         overlap: p.overlap,
         pipeline: p.pipeline,
-        seed: cfg.seed,
+        seed,
     };
     let gpu = Gpu::new(0).unwrap_or_else(|e| fail(format!("CUDA GPU required: {e}")));
     println!("rlf training ({path})");
     println!("  gpu       {}", gpu.name);
+    println!("  seed      {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)");
     println!("  arenas    {} ({} agents), obs {}, {} actions, tick skip {}", pool.num_envs(), pool.num_agents(), pool.obs_dim(), pool.num_actions(), cfg.tick_skip);
     let mut trainer = Trainer::new(pool, ppo, &gpu);
 
@@ -397,23 +437,36 @@ fn main() {
         if trainer.cfg.overlap { "on" } else { "off" }
     );
     println!("  output    {} (create a file named STOP there to save and exit)", ckpt.display());
-    println!();
+    println!("  columns   ep len = mean episode length (game time), goals = blue-orange, blue = blue team mean return,");
+    println!("            kl / clip = policy change per update, v loss / expl = value loss and explained variance");
 
     let started = std::time::Instant::now();
+    let mut window: Vec<IterStats> = Vec::new();
+    let mut rows = 0u64;
     loop {
         let s = trainer.iterate();
-        println!("{}", report(&s, cfg.tick_skip, trainer.cfg.epochs, started.elapsed().as_secs_f32(), s.iteration % 10 == 0));
         append_csv(&csv, &s);
         let stopping = stop.exists();
+        let mut saved = false;
         if s.iteration % cfg.checkpoint_every == 0 || stopping {
             match trainer.save(&ckpt) {
-                Ok(()) => println!("  saved     {}", ckpt.display()),
+                Ok(()) => saved = true,
                 Err(e) => eprintln!("  checkpoint FAILED: {e}"),
             }
         }
+        if rows % HEADER_EVERY == 0 {
+            println!("{}", table_header());
+        }
+        println!("{}", table_row(&s, cfg.tick_skip, saved));
+        rows += 1;
+        window.push(s);
+        if window.len() as u64 >= SUMMARY_EVERY {
+            println!("{}", summary(&window, started.elapsed().as_secs_f32(), trainer.total_steps));
+            window.clear();
+        }
         if stopping {
             let _ = std::fs::remove_file(&stop);
-            println!("STOP file found: saved and exiting");
+            println!("\nSTOP file found: saved to {} and exiting", ckpt.display());
             break;
         }
     }
