@@ -2,6 +2,8 @@
 //!
 //! Env overrides: CUDA_PATH (toolkit), RLF_CUDA_ARCH (compute capability, default 120 = RTX 50xx),
 //! RLF_CCBIN (folder with the host compiler, cl.exe on Windows).
+//!
+//! Owns native linkage: the toolkit's static cuda.lib driver loader on Windows, libcuda.so on Linux.
 
 use std::env;
 use std::path::{Path, PathBuf};
