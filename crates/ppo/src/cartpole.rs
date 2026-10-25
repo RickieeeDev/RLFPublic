@@ -93,7 +93,7 @@ impl VecEnv for CartPole {
                 if truncated {
                     buf.final_obs[i * 4..i * 4 + 4].copy_from_slice(&s);
                 }
-                buf.episodes.push(EpisodeInfo { mode: GameMode::TheVoid, env: i, length: self.steps[i], mean_return: self.steps[i] as f32, blue_return: None, scored_by: None, truncated });
+                buf.episodes.push(EpisodeInfo { mode: GameMode::TheVoid, env: i, length: self.steps[i], mean_return: self.steps[i] as f32, blue_return: None, scored_by: None, truncated, partial: false });
                 self.reset_one(i);
             }
             buf.obs[i * 4..i * 4 + 4].copy_from_slice(&self.state[i]);

@@ -847,24 +847,27 @@ impl<E: VecEnv + Send> Trainer<E> {
         if episodes.is_empty() {
             return;
         }
-        let k = episodes.len() as f32;
         let (mut ret, mut len, mut blue) = (CompSum::default(), CompSum::default(), CompSum::default());
-        let mut n_blue = 0u32;
+        let (mut n_full, mut n_blue) = (0u32, 0u32);
         for e in episodes {
+            // Every end event contributes to reset/goal counts. Only complete episodes
+            // contribute to return/length means, so warm-up cannot contaminate them.
+            match e.scored_by {
+                Some(Team::Blue) => stats.goals_blue += 1,
+                Some(Team::Orange) => stats.goals_orange += 1,
+                None => {}
+            }
+            if e.partial { continue; }
+            n_full += 1;
             ret.add(e.mean_return);
             len.add(e.length as f32);
             if let Some(b) = e.blue_return {
                 blue.add(b);
                 n_blue += 1;
             }
-            match e.scored_by {
-                Some(Team::Blue) => stats.goals_blue += 1,
-                Some(Team::Orange) => stats.goals_orange += 1,
-                None => {}
-            }
         }
-        stats.mean_episode_return = Some(ret.value() / k);
-        stats.mean_episode_length = Some(len.value() / k);
+        stats.mean_episode_return = (n_full > 0).then(|| ret.value() / n_full as f32);
+        stats.mean_episode_length = (n_full > 0).then(|| len.value() / n_full as f32);
         stats.mean_blue_return = (n_blue > 0).then(|| blue.value() / n_blue as f32);
     }
 
@@ -889,6 +892,20 @@ impl<E: VecEnv + Send> Trainer<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_warmup_episodes_count_ends_but_not_return_means() {
+        let partial = EpisodeInfo { mode: rlf_env::GameMode::Soccar, env: 0, length: 100, mean_return: 100.0, blue_return: Some(100.0), scored_by: Some(Team::Blue), truncated: false, partial: true };
+        let full = EpisodeInfo { length: 8, mean_return: 2.0, blue_return: Some(3.0), scored_by: None, partial: false, ..partial };
+        let mut stats = IterStats::default();
+        Trainer::<crate::cartpole::CartPole>::episode_stats(&[partial, full], &mut stats);
+        assert_eq!((stats.episodes, stats.goals_blue), (2, 1));
+        assert_eq!((stats.mean_episode_return, stats.mean_episode_length, stats.mean_blue_return), (Some(2.0), Some(8.0), Some(3.0)));
+        let mut stats = IterStats::default();
+        Trainer::<crate::cartpole::CartPole>::episode_stats(&[partial], &mut stats);
+        assert_eq!(stats.episodes, 1);
+        assert!(stats.mean_episode_return.is_none() && stats.mean_episode_length.is_none());
+    }
 
     struct BootstrapEnv { ticks: [usize; 6] }
 

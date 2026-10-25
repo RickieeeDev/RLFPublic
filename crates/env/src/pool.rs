@@ -53,6 +53,9 @@ pub struct EpisodeInfo {
     pub blue_return: Option<f32>,
     pub scored_by: Option<Team>,
     pub truncated: bool,
+    /// Started during warm-up: return/length include decisions outside the training run.
+    /// The end event is still counted, but training return/length summaries exclude it.
+    pub partial: bool,
 }
 
 /// Per-step outputs, sized for every agent of the pool
@@ -68,6 +71,21 @@ pub struct StepBuffers {
     pub episodes: Vec<EpisodeInfo>,
 }
 
+/// Actual simulation work performed before collecting the first training rollout.
+#[derive(Clone, Debug, Default)]
+pub struct StartupStats {
+    pub offsets: Vec<u32>,
+    pub arena_steps: u64,
+    pub agent_steps: u64,
+}
+
+#[derive(Clone, Copy)]
+struct StartupStagger {
+    horizon: u32,
+    stride: u32,
+    seed: u64,
+}
+
 struct Env {
     arena: Arena,
     info: Arc<ModeInfo>,
@@ -80,6 +98,8 @@ struct Env {
     length: u32,
     returns: Vec<CompSum>,
     finished: Option<EpisodeInfo>,
+    /// Only episodes that started after warm-up contribute to return/length means.
+    full_episode: bool,
 }
 
 /// One env's slices of the output buffers
@@ -108,6 +128,8 @@ pub struct EnvPool {
     actions: Arc<dyn ActionParser>,
     num_agents: usize,
     stats: RewardStats,
+    startup_stagger: Option<StartupStagger>,
+    startup_stats: StartupStats,
 }
 
 impl Env {
@@ -122,6 +144,7 @@ impl Env {
         }
         self.length = 0;
         self.returns.iter_mut().for_each(|r| *r = CompSum::default());
+        self.full_episode = true;
     }
 
     fn write_obs(&self, obs: &dyn ObsBuilder, out: &mut [f32]) {
@@ -192,6 +215,7 @@ impl Env {
                 blue_return: (self.cfg.blue > 0).then(|| blue.value() / self.cfg.blue as f32),
                 scored_by: self.state.goal_scored_by,
                 truncated: d == Done::Truncated,
+                partial: !self.full_episode,
             });
             self.reset();
         }
@@ -200,7 +224,8 @@ impl Env {
 }
 
 impl EnvPool {
-    /// Builds the arenas (loading collision meshes from `mesh_dir` if needed) and resets them.
+    /// Builds the arenas (loading collision meshes if needed). Call `reset` to initialize
+    /// their observations and perform any configured startup warm-up.
     pub fn new(configs: &[EnvConfig], components: EnvComponents, mesh_dir: impl AsRef<Path>, seed: u64) -> std::io::Result<Self> {
         let modes: Vec<GameMode> = configs.iter().map(|c| c.mode).collect();
         init_meshes(mesh_dir, &modes)?;
@@ -240,10 +265,11 @@ impl EnvPool {
                 length: 0,
                 returns: vec![CompSum::default(); cfg.num_cars()],
                 finished: None,
+                full_episode: true,
             });
         }
         let num_agents = configs.iter().map(|c| c.num_cars()).sum();
-        Ok(Self { envs, obs: components.obs, actions: components.actions, num_agents, stats: RewardStats::default() })
+        Ok(Self { envs, obs: components.obs, actions: components.actions, num_agents, stats: RewardStats::default(), startup_stagger: None, startup_stats: StartupStats::default() })
     }
 
     pub fn num_envs(&self) -> usize {
@@ -271,14 +297,58 @@ impl EnvPool {
         }
     }
 
-    /// Resets every arena and writes the first observations into `obs`
+    /// Staggers only the next explicit pool reset with seeded, legal random actions.
+    /// Balanced shuffled cohorts advance by 0, stride, ... decisions, strictly below horizon.
+    /// Real steps update physics, rewards and terminal conditions; no episode clocks are faked.
+    pub fn stagger_next_reset(&mut self, horizon: u32, stride: u32, seed: u64) {
+        assert!(horizon > 0 && stride > 0, "stagger horizon and stride must be positive");
+        self.startup_stagger = Some(StartupStagger { horizon, stride, seed });
+    }
+
+    pub fn startup_stats(&self) -> &StartupStats {
+        &self.startup_stats
+    }
+
+    /// Resets every arena and writes the first observations into `obs`. Any requested startup
+    /// warm-up is consumed here; ordinary episode auto-resets always remain unchanged.
     pub fn reset(&mut self, obs: &mut [f32]) {
         let d = self.obs_dim();
         assert_eq!(obs.len(), self.num_agents * d);
-        let ob = &*self.obs;
+        let warmup = self.startup_stagger.take();
+        let mut offsets = vec![0; self.envs.len()];
+        if let Some(s) = warmup {
+            let groups = s.horizon.div_ceil(s.stride) as usize;
+            for (i, offset) in offsets.iter_mut().enumerate() { *offset = (i % groups) as u32 * s.stride; }
+            Rng::new(s.seed).shuffle(&mut offsets);
+        }
+        self.startup_stats = StartupStats {
+            arena_steps: offsets.iter().map(|&n| n as u64).sum(),
+            agent_steps: offsets.iter().zip(&self.envs).map(|(&n, e)| n as u64 * e.cfg.num_cars() as u64).sum(),
+            offsets: offsets.clone(),
+        };
+        let (ob, ac) = (&*self.obs, &*self.actions);
         let slices = split_by(obs, self.envs.iter().map(|e| e.cfg.num_cars() * d));
-        self.envs.par_iter_mut().zip(slices).for_each(|(env, o)| {
+        self.envs.par_iter_mut().zip(slices).enumerate().for_each(|(i, (env, o))| {
             env.reset();
+            if offsets[i] > 0 {
+                let n = env.cfg.num_cars();
+                // Separate from environment reset RNG and policy action RNG. Scheduling does
+                // not affect either stream, and each arena has its own warm-up stream.
+                let mut rng = Rng::new(warmup.unwrap().seed ^ (i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+                let mut actions = vec![0; n];
+                let mut fin = vec![0.0; n * d];
+                let mut rewards = vec![0.0; n];
+                let mut term = vec![0; n];
+                let mut trunc = vec![0; n];
+                for _ in 0..offsets[i] {
+                    for a in &mut actions { *a = rng.below(ac.num_actions() as u64) as u32; }
+                    env.step(ob, ac, EnvOut { obs: o, final_obs: &mut fin, rewards: &mut rewards, terminated: &mut term, truncated: &mut trunc, actions: &actions });
+                }
+                env.finished = None;
+                env.full_episode = env.length == 0;
+                // Keep per-episode reward state, but discard warm-up component statistics.
+                env.reward.drain_stats(&mut RewardStats::default());
+            }
             env.write_obs(ob, o);
         });
     }
