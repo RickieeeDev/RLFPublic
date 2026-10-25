@@ -74,7 +74,9 @@ fn main() {
 
     let lib = if cfg!(windows) { cuda.join("lib").join("x64") } else { cuda.join("lib64") };
     println!("cargo:rustc-link-search=native={}", lib.display());
-    println!("cargo:rustc-link-lib=dylib=cuda");
+    // Recent Windows toolkits ship cuda.lib as a static driver loader, not a DLL import library.
+    let kind = if cfg!(windows) { "static" } else { "dylib" };
+    println!("cargo:rustc-link-lib={kind}=cuda");
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=RLF_CUDA_ARCH");

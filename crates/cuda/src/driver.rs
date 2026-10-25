@@ -21,7 +21,6 @@ pub type DevPtr = u64;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
 
-#[link(name = "cuda")]
 unsafe extern "C" {
     fn cuInit(flags: c_uint) -> CuResult;
     fn cuDeviceGetCount(count: *mut c_int) -> CuResult;
