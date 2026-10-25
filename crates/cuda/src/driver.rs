@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn cuDeviceGetAttribute(value: *mut c_int, attr: c_int, dev: CuDevice) -> CuResult;
     fn cuDevicePrimaryCtxRetain(ctx: *mut CuContext, dev: CuDevice) -> CuResult;
     fn cuDevicePrimaryCtxRelease_v2(dev: CuDevice) -> CuResult;
+    fn cuCtxGetCurrent(ctx: *mut CuContext) -> CuResult;
     fn cuCtxSetCurrent(ctx: CuContext) -> CuResult;
     fn cuStreamCreateWithPriority(stream: *mut CuStream, flags: c_uint, priority: c_int) -> CuResult;
     fn cuCtxGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CuResult;
@@ -233,8 +234,14 @@ impl Gpu {
     /// Makes the context current on this thread and returns this thread's stream
     #[inline]
     pub(crate) fn stream(&self) -> CuStream {
-        // SAFETY: ctx stays valid for the life of self
-        must(unsafe { cuCtxSetCurrent(self.ctx) }, "cuCtxSetCurrent");
+        // Query the actual thread context so callers may still use other CUDA libraries.
+        // Rebinding an already-current context can block on concurrent driver work (WDDM).
+        let mut current = std::ptr::null_mut();
+        // SAFETY: valid out-pointer; self.ctx stays valid for the life of self.
+        must(unsafe { cuCtxGetCurrent(&mut current) }, "cuCtxGetCurrent");
+        if current != self.ctx {
+            must(unsafe { cuCtxSetCurrent(self.ctx) }, "cuCtxSetCurrent");
+        }
         STREAMS.with_borrow_mut(|ts| {
             if let Some(&(_, s, _)) = ts.0.iter().find(|(id, _, _)| *id == self.id) {
                 return s;
@@ -672,5 +679,26 @@ impl Drop for GraphExec {
         self.gpu.sync();
         // SAFETY: destroyed exactly once, after this thread's queued launches finished
         unsafe { cuGraphExecDestroy(self.exec) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_restores_context_after_external_change() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        let values = [1.0f32, -0.0, -3.5, f32::MIN_POSITIVE];
+        let data = DeviceBuffer::from_slice(&gpu, &values);
+        for _ in 0..3 {
+            // SAFETY: clearing this thread's current context does not destroy the context.
+            must(unsafe { cuCtxSetCurrent(std::ptr::null_mut()) }, "cuCtxSetCurrent");
+            let got = data.to_vec();
+            assert!(got.iter().zip(&values).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
 }

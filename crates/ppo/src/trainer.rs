@@ -194,6 +194,11 @@ pub struct Collector<E: VecEnv> {
     value: Infer,
     gpu: Arc<Gpu>,
     input: DeviceBuffer<f32>,
+    /// Final observations normalized at truncation time. The critic stays fixed during the
+    /// rollout, so these can be evaluated together after stepping instead of synchronizing
+    /// a small value-network pass at every half-step.
+    bootstrap_obs: Vec<f32>,
+    bootstrap_rows: Vec<usize>,
     /// `buf.obs` always holds every agent's latest raw observation: each (partial) step
     /// overwrites only the stepped agents' rows
     buf: StepBuffers,
@@ -238,13 +243,31 @@ impl<E: VecEnv> Collector<E> {
         }
     }
 
-    /// Value of raw (unnormalized) observation rows
-    fn values_of_raw(&mut self, raw: &[f32], rows: usize) -> Vec<f32> {
-        let mut x = vec![0.0; raw.len()];
-        self.normalize_into(raw, &mut x);
-        self.input.ensure(x.len());
-        self.input.upload(&x);
-        self.value.forward(&self.input, rows).to_vec()
+    /// Completes time-limit bootstraps and returns the final step's next-state values. The
+    /// queued rows already have their historical normalization; only the last observations
+    /// use the current statistics. Chunking bounds the GPU activation memory.
+    fn complete_bootstraps(&mut self, rollout: &mut Rollout) -> Vec<f32> {
+        let (n, d) = (self.env.num_agents(), self.env.obs_dim());
+        let pending = self.bootstrap_rows.len();
+        let mut obs = std::mem::take(&mut self.bootstrap_obs);
+        debug_assert_eq!(obs.len(), pending * d);
+        obs.extend_from_slice(&self.buf.obs);
+        if let Some(norm) = &self.obs_norm { norm.apply_in_place(&mut obs[pending * d..]); }
+        let rows = pending + n;
+        // Round the staging capacity up so small changes in truncation counts do not allocate.
+        self.input.ensure(rows.min(VALUE_CHUNK).next_power_of_two().min(VALUE_CHUNK) * d);
+        let mut values = Vec::with_capacity(rows);
+        for chunk in obs.chunks(VALUE_CHUNK * d) {
+            self.input.upload(chunk);
+            values.extend_from_slice(self.value.forward(&self.input, chunk.len() / d));
+        }
+        for (&row, &value) in self.bootstrap_rows.iter().zip(&values) {
+            rollout.rewards[row] = self.gamma.mul_add(value, rollout.rewards[row]);
+        }
+        self.bootstrap_rows.clear();
+        obs.clear();
+        self.bootstrap_obs = obs;
+        values.split_off(pending)
     }
 
     pub fn sync_from(&mut self, policy: &Net, value: &Net) {
@@ -356,7 +379,6 @@ impl<E: VecEnv> Collector<E> {
     /// step `t` of their rollout
     fn finish(&mut self, r: &mut Rollout, t: usize, start: usize, len: usize, slot: usize) {
         let (n, d) = (self.env.num_agents(), self.env.obs_dim());
-        let gamma = self.gamma;
         let end = start + len;
         let t_env = Instant::now();
         if len == n {
@@ -371,17 +393,16 @@ impl<E: VecEnv> Collector<E> {
         if let Some(s) = &mut self.reward_scaler {
             s.scale_range(start, &mut rewards[start..end], |i| term[start + i] != 0 || trunc[start + i] != 0);
         }
-        // Truncated episodes: fold the value of the final state into the last reward
+        // Snapshot the normalization now. Renormalizing these rows after collection would
+        // use newer statistics and change the time-limit targets.
         let cut: Vec<usize> = (start..end).filter(|&i| self.buf.truncated[i] != 0).collect();
         if !cut.is_empty() {
-            let mut fin = Vec::with_capacity(cut.len() * d);
+            let first = self.bootstrap_obs.len();
             for &i in &cut {
-                fin.extend_from_slice(&self.buf.final_obs[i * d..(i + 1) * d]);
+                self.bootstrap_obs.extend_from_slice(&self.buf.final_obs[i * d..(i + 1) * d]);
+                self.bootstrap_rows.push(t * n + i);
             }
-            let v = self.values_of_raw(&fin, cut.len());
-            for (k, &i) in cut.iter().enumerate() {
-                rewards[i] = gamma.mul_add(v[k], rewards[i]);
-            }
+            if let Some(norm) = &self.obs_norm { norm.apply_in_place(&mut self.bootstrap_obs[first..]); }
         }
 
         let o = t * n;
@@ -401,6 +422,8 @@ impl<E: VecEnv> Collector<E> {
         self.norm_secs = 0.0;
         self.gpu_secs = 0.0;
         self.sample_secs = 0.0;
+        self.bootstrap_obs.clear();
+        self.bootstrap_rows.clear();
         if self.obs_norm.is_none() {
             // Without normalization the kernel is the identity (mean 0, scale 1, no clipping)
             self.mean_host.fill(0.0);
@@ -448,9 +471,7 @@ impl<E: VecEnv> Collector<E> {
             start += rows;
         }
         g.values.download(&mut r.values);
-        let raw = std::mem::take(&mut self.buf.obs);
-        let last = self.values_of_raw(&raw, n);
-        self.buf.obs = raw;
+        let last = self.complete_bootstraps(r);
         r.compute_gae(&last, self.gamma, self.gae_lambda);
         if self.normalize_advantages {
             r.normalize_advantages();
@@ -682,6 +703,8 @@ impl<E: VecEnv + Send> Trainer<E> {
             value: Infer::new(gpu, &value_mlp),
             gpu: gpu.clone(),
             input: DeviceBuffer::zeros(gpu, 0),
+            bootstrap_obs: Vec::new(),
+            bootstrap_rows: Vec::new(),
             buf,
             raw_host: HostBuffer::new(Some(gpu), n * d),
             mean_host: HostBuffer::new(Some(gpu), d),
@@ -866,6 +889,123 @@ impl<E: VecEnv + Send> Trainer<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BootstrapEnv { ticks: [usize; 6] }
+
+    impl VecEnv for BootstrapEnv {
+        fn num_agents(&self) -> usize { 6 }
+        fn obs_dim(&self) -> usize { 1 }
+        fn num_actions(&self) -> usize { 2 }
+        fn new_buffers(&self) -> StepBuffers {
+            StepBuffers { obs: vec![0.0; 6], final_obs: vec![0.0; 6], rewards: vec![0.0; 6], terminated: vec![0; 6], truncated: vec![0; 6], episodes: Vec::new() }
+        }
+        fn reset(&mut self, obs: &mut [f32]) {
+            self.ticks.fill(0);
+            for (i, v) in obs.iter_mut().enumerate() { *v = i as f32 + 1.0; }
+        }
+        fn step(&mut self, actions: &[u32], buf: &mut StepBuffers) { self.step_range(0, 6, actions, buf); }
+        fn split_point(&self) -> Option<usize> { Some(3) }
+        fn step_range(&mut self, start: usize, end: usize, _actions: &[u32], buf: &mut StepBuffers) {
+            buf.episodes.clear();
+            for i in start..end {
+                self.ticks[i] += 1;
+                let final_obs = self.ticks[i] as f32 * 10.0 + i as f32;
+                buf.final_obs[i] = final_obs;
+                buf.truncated[i] = (i % 3 == 0) as u8;
+                buf.terminated[i] = (i % 3 == 1) as u8;
+                buf.obs[i] = if i % 3 == 2 { final_obs } else { -final_obs };
+                buf.rewards[i] = 1.0 + i as f32 * 0.25;
+            }
+        }
+    }
+
+    #[test]
+    fn batched_bootstraps_keep_historical_normalization_and_gae() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        for normalize in [false, true] {
+            for pipeline in [false, true] {
+                for scale_rewards in [false, true] {
+                    let cfg = PpoConfig { steps_per_iter: 3, policy_hidden: vec![], value_hidden: vec![], normalize_obs: normalize, scale_rewards, ..PpoConfig::default() };
+                    let mut trainer = Trainer::new(BootstrapEnv { ticks: [0; 6] }, cfg, &gpu);
+                    let c = &mut trainer.collector;
+                    // An affine critic makes the reference independent of GPU tiling/batch size.
+                    c.value.mlp.params.upload(&[2.0, 1.0]);
+                    let mut rollout = Rollout::new(3, 6);
+                    let mut reference = Rollout::new(3, 6);
+                    for t in 0..3 {
+                        let ranges = if pipeline { vec![(0, 3, 0), (3, 3, 1)] } else { vec![(0, 6, 0)] };
+                        for (start, len, slot) in ranges {
+                            if let Some(norm) = &mut c.obs_norm {
+                                let observed: Vec<f32> = (start..start + len).map(|i| (t * 40 + i + 1) as f32).collect();
+                                norm.update(&observed, len);
+                            }
+                            c.finish(&mut rollout, t, start, len, slot);
+                            for i in start..start + len {
+                                let k = t * 6 + i;
+                                reference.rewards[k] = rollout.rewards[k];
+                                reference.dones[k] = rollout.dones[k];
+                                if c.buf.truncated[i] != 0 {
+                                    let mut normalized = [0.0];
+                                    c.normalize_into(&c.buf.final_obs[i..i + 1], &mut normalized);
+                                    let v = 2.0f32.mul_add(normalized[0], 1.0);
+                                    reference.rewards[k] = c.gamma.mul_add(v, reference.rewards[k]);
+                                }
+                            }
+                        }
+                    }
+                    // Make the final statistics very different; queued terminal states must keep
+                    // their original normalization, while the last observations use the new one.
+                    if let Some(norm) = &mut c.obs_norm { norm.update(&[10000.0, -10000.0], 2); }
+                    let mut normalized_last = vec![0.0; 6];
+                    c.normalize_into(&c.buf.obs, &mut normalized_last);
+                    let want_last: Vec<f32> = normalized_last.iter().map(|&x| 2.0f32.mul_add(x, 1.0)).collect();
+                    let last = c.complete_bootstraps(&mut rollout);
+                    assert_eq!(last, want_last);
+                    assert_eq!(rollout.rewards, reference.rewards, "normalize={normalize} pipeline={pipeline} scale={scale_rewards}");
+                    assert!(c.bootstrap_obs.is_empty() && c.bootstrap_rows.is_empty());
+                    c.complete_bootstraps(&mut rollout);
+                    assert_eq!(rollout.rewards, reference.rewards, "bootstrap was added twice");
+                    rollout.compute_gae(&last, c.gamma, c.gae_lambda);
+                    reference.compute_gae(&want_last, c.gamma, c.gae_lambda);
+                    assert_eq!(rollout.advantages, reference.advantages);
+                    assert_eq!(rollout.returns, reference.returns);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_bootstraps_cross_value_chunk_boundary() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        // Two agents truncate each step: leave a partial final chunk containing both
+        // bootstrap rows and the six final observations.
+        let steps = VALUE_CHUNK / 2 + 1;
+        let cfg = PpoConfig { steps_per_iter: steps, policy_hidden: vec![], value_hidden: vec![], normalize_obs: false, scale_rewards: false, ..PpoConfig::default() };
+        let mut trainer = Trainer::new(BootstrapEnv { ticks: [0; 6] }, cfg, &gpu);
+        let c = &mut trainer.collector;
+        c.value.mlp.params.upload(&[2.0, 1.0]);
+        let mut rollout = Rollout::new(steps, 6);
+        for t in 0..steps { c.finish(&mut rollout, t, 0, 6, 0); }
+        let last = c.complete_bootstraps(&mut rollout);
+        for t in 0..steps {
+            for i in 0..6 {
+                let reward = 1.0 + i as f32 * 0.25;
+                let want = if i % 3 == 0 {
+                    let value = 2.0f32.mul_add((t + 1) as f32 * 10.0 + i as f32, 1.0);
+                    c.gamma.mul_add(value, reward)
+                } else { reward };
+                assert_eq!(rollout.rewards[t * 6 + i], want);
+            }
+        }
+        let want_last: Vec<f32> = c.buf.obs.iter().map(|&x| 2.0f32.mul_add(x, 1.0)).collect();
+        assert_eq!(last, want_last);
+    }
 
     #[test]
     fn partial_minibatches_are_weighted_by_samples() {

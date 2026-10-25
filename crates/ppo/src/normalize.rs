@@ -71,6 +71,20 @@ impl ObsNormalizer {
             }
         });
     }
+
+    /// Normalizes stored observations with the current statistics, without a second row buffer.
+    pub fn apply_in_place(&self, obs: &mut [f32]) {
+        let dim = self.stats.dim();
+        assert_eq!(obs.len() % dim, 0);
+        let (clip, mean, inv) = (self.clip, &self.mean, &self.inv_std);
+        obs.par_chunks_mut(dim * 64).for_each(|chunk| {
+            for row in chunk.chunks_exact_mut(dim) {
+                for i in 0..dim {
+                    row[i] = ((row[i] - mean[i]) * inv[i]).clamp(-clip, clip);
+                }
+            }
+        });
+    }
 }
 
 /// Divides rewards by the running RMS of each agent's discounted return, which keeps value
