@@ -19,7 +19,7 @@ count = 2048              # many arenas: per-step overheads are shared by more a
 
 [episodes]
 timeout_seconds = 300.0   # truncate after this much game time
-no_touch_seconds = 10.0   # truncate when nobody touched the ball for this long
+no_touch_seconds = 15.0   # truncate when nobody touched the ball for this long
 kickoff_weight = 1.0      # how episodes start
 random_weight = 1.0
 
