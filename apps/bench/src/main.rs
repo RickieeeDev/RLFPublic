@@ -4,6 +4,7 @@
 //!             [--tick-skip N] [--seconds S] [--threads N] [--meshes DIR]
 //!   bench nn  [--batch N] [--seconds S] [--threads N]
 //!   bench gpu [--batch N] [--seconds S]
+//!   bench ppo [--seeds N] [--iterations N] [--adaptive 0|1] [--kl-minibatch 0|1]
 //!   bench env [--mode M] [--team-size N] [--arenas N] [--seconds S] [--threads N] [--meshes DIR]
 
 use rayon::prelude::*;
@@ -625,10 +626,57 @@ fn bench_learner(args: &Args) {
     println!("  matmul work {:.2} TFLOP -> {:.1} TFLOP/s effective over the whole minibatch", flop / 1e12, flop / untimed / 1e9);
 }
 
+/// Repeatable sample-efficiency check on CartPole; report both samples and wall time.
+fn bench_ppo(args: &Args) {
+    use rlf_cuda::Gpu;
+    use rlf_ppo::{AdaptiveLr, PpoConfig, Trainer, cartpole::CartPole};
+    let seeds: usize = args.get("seeds", 5);
+    let iterations: usize = args.get("iterations", 80);
+    let adaptive = args.get("adaptive", 0u32) != 0;
+    let kl_minibatch = args.get("kl-minibatch", 1u32) != 0;
+    let lr: f32 = args.get("policy-lr", 1e-3);
+    assert!(seeds > 0 && iterations > 0);
+    let gpu = Gpu::new(0).expect("CUDA GPU");
+    let mut solved_steps = Vec::new();
+    let mut total_steps = 0u64;
+    let mut total_seconds = 0.0f32;
+    println!("PPO CartPole: {seeds} seeds, max {iterations} iterations, adaptive LR {adaptive}, minibatch KL {kl_minibatch}");
+    for seed in 1..=seeds {
+        let cfg = PpoConfig {
+            steps_per_iter: 128, epochs: 8, minibatch_size: 2048, ent_coef: 0.0,
+            policy_lr: lr, value_lr: 1e-3, policy_hidden: vec![64, 64], value_hidden: vec![64, 64],
+            activation: Activation::Tanh, seed: seed as u64, kl_check_minibatch: kl_minibatch,
+            adaptive_policy_lr: adaptive.then_some(AdaptiveLr { min: lr * 0.1, max: lr * 3.0 }),
+            ..PpoConfig::default()
+        };
+        let mut trainer = Trainer::new(CartPole::new(64, seed as u64), cfg, &gpu);
+        let start = Instant::now();
+        let (mut best, mut updates, mut stops) = (0.0f32, 0usize, 0usize);
+        for _ in 0..iterations {
+            let stats = trainer.iterate();
+            best = best.max(stats.mean_episode_length.unwrap_or(0.0));
+            updates += stats.minibatches_run;
+            stops += stats.kl_stopped as usize;
+            if best >= 450.0 { break; }
+        }
+        let elapsed = start.elapsed().as_secs_f32();
+        total_steps += trainer.total_steps;
+        total_seconds += elapsed;
+        if best >= 450.0 { solved_steps.push(trainer.total_steps); }
+        println!("  seed {seed}: best {best:.1}, {} steps, {elapsed:.2}s, {updates} updates, {stops} KL stops, LR {:.2e}{}",
+            trainer.total_steps, trainer.learner.policy.adam.lr, if best >= 450.0 { " (solved)" } else { " (limit reached)" });
+    }
+    solved_steps.sort_unstable();
+    println!("  solved {}/{seeds}; {:.0} overall steps/s", solved_steps.len(), total_steps as f32 / total_seconds);
+    if !solved_steps.is_empty() {
+        println!("  median steps to 450 among solved seeds: {}", solved_steps[solved_steps.len() / 2]);
+    }
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
-        eprintln!("usage: bench <sim|nn> [--option value ...]");
+        eprintln!("usage: bench <sim|nn|gpu|env|contention|kernels|learner|ppo> [--option value ...]");
         std::process::exit(2);
     };
     let args = Args::parse(rest);
@@ -643,6 +691,7 @@ fn main() {
         "contention" => bench_contention(&args),
         "kernels" => bench_kernels(&args),
         "learner" => bench_learner(&args),
+        "ppo" => bench_ppo(&args),
         _ => {
             eprintln!("unknown command {cmd}");
             std::process::exit(2);

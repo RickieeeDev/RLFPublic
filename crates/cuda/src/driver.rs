@@ -118,6 +118,7 @@ macro_rules! kernels {
 
 kernels!(
     gemm_nt, gemm_nn, gemm_tn, gemm_tt, gemm_nt_w, gemm_nn_w, gemm_tn_w, gemm_tt_w, gemm_reduce, act_backward, adam_step, scale, col_sums_partial, col_sums_final, sumsq_partial, gather_rows,
+    gemm_nt_k256, gemm_nn_k256, gemm_tn_k256, gemm_tt_k256, gemm_nt_w_k256, gemm_nn_w_k256, gemm_tn_w_k256, gemm_tt_w_k256,
     ppo_policy_loss, ppo_value_loss, normalize_obs, sample_actions, reduce_block_stats, norm_clip_ctl, adam_step_ctl,
 );
 

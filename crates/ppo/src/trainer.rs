@@ -4,9 +4,8 @@
 //! inference-only copy of the networks, and the `Learner` owns the trainable networks. With
 //! `overlap` on, the next rollout is collected (CPU-heavy) while the current one is trained on
 //! (GPU-heavy), so an iteration costs max(collect, train) instead of their sum. The collected
-//! actions then come from the policy one update behind; this is correct for PPO because the
-//! stored log-probabilities are those of the policy that actually acted, which is exactly what
-//! the importance ratio needs.
+//! actions then come from the policy one update behind. Stored behavior log-probabilities give
+//! the correct action importance ratios, but policy lag remains; KL checks monitor policy drift.
 
 use crate::buffer::Rollout;
 use crate::dist::{log_softmax, sample};
@@ -36,8 +35,12 @@ pub struct PpoConfig {
     pub policy_lr: f32,
     pub value_lr: f32,
     pub max_grad_norm: f32,
-    /// Stop the epochs early when the approximate KL of an epoch exceeds 1.5 × this
+    /// Stop further updates when approximate KL exceeds 1.5 × this
     pub target_kl: Option<f32>,
+    /// Check KL before each optimizer update. False retains one check after each epoch.
+    pub kl_check_minibatch: bool,
+    /// Optional bounded policy learning-rate adaptation using target_kl; critic LR stays fixed.
+    pub adaptive_policy_lr: Option<AdaptiveLr>,
     pub policy_hidden: Vec<usize>,
     pub value_hidden: Vec<usize>,
     pub activation: Activation,
@@ -68,6 +71,8 @@ impl Default for PpoConfig {
             value_lr: 5e-4,
             max_grad_norm: 0.5,
             target_kl: Some(0.03),
+            kl_check_minibatch: false,
+            adaptive_policy_lr: None,
             policy_hidden: vec![512, 512],
             value_hidden: vec![512, 512],
             activation: Activation::Relu,
@@ -79,6 +84,25 @@ impl Default for PpoConfig {
             cuda_graphs: true,
             seed: 0,
         }
+    }
+}
+
+/// Bounds for a KL-adaptive policy learning rate (RSL-RL-style factors of 1.5). Adaptation runs
+/// once per epoch; an early stop also reduces the rate. This changes optimization, not precision.
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptiveLr {
+    pub min: f32,
+    pub max: f32,
+}
+
+impl AdaptiveLr {
+    fn next(self, lr: f32, kl: f32, target: f32, stopped: bool) -> f32 {
+        let next = if stopped || !kl.is_finite() || kl > 2.0 * target {
+            lr / 1.5
+        } else if kl > 0.0 && kl < 0.5 * target {
+            lr * 1.5
+        } else { lr };
+        next.clamp(self.min, self.max)
     }
 }
 
@@ -111,6 +135,11 @@ pub struct IterStats {
     pub policy_grad_norm: f32,
     pub value_grad_norm: f32,
     pub epochs_run: usize,
+    /// Completed policy + value minibatch updates (an early stop can interrupt an epoch)
+    pub minibatches_run: usize,
+    pub kl_stopped: bool,
+    /// Policy learning rate after this iteration's optional adaptation
+    pub policy_lr: f32,
     pub reward_components: Vec<(String, f32)>,
     /// One-off messages from this iteration (e.g. a feature that had to be switched off)
     pub notes: Vec<String>,
@@ -452,6 +481,37 @@ struct LearnerBuffers {
 /// value loss sums, value norm control
 const SLOT: usize = gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS + gops::NORM_CTL;
 
+/// Loss statistics are sample-weighted, while gradient norms describe optimizer steps.
+#[derive(Default)]
+struct UpdateTotals {
+    sums: [CompSum; 5],
+    norms: [CompSum; 2],
+    samples: usize,
+    batches: usize,
+}
+
+impl UpdateTotals {
+    fn add(&mut self, rows: usize, st: &[f32]) {
+        for k in 0..4 { self.sums[k].add_comp(CompSum { sum: st[2 * k], comp: st[2 * k + 1] }); }
+        let vo = gops::POLICY_STATS + gops::NORM_CTL;
+        self.sums[4].add_comp(CompSum { sum: st[vo], comp: st[vo + 1] });
+        self.norms[0].add(st[gops::POLICY_STATS]);
+        self.norms[1].add(st[vo + gops::VALUE_STATS]);
+        self.samples += rows;
+        self.batches += 1;
+    }
+
+    fn write(&self, ent_coef: f32, stats: &mut IterStats) {
+        let mean = |s: CompSum| s.value() / self.samples.max(1) as f32;
+        let entropy = mean(self.sums[1]);
+        stats.policy = PolicyStats { loss: mean(self.sums[0]) - ent_coef * entropy, entropy, approx_kl: mean(self.sums[2]), clip_frac: mean(self.sums[3]) };
+        stats.value_loss = 0.5 * mean(self.sums[4]);
+        stats.policy_grad_norm = self.norms[0].value() / self.batches.max(1) as f32;
+        stats.value_grad_norm = self.norms[1].value() / self.batches.max(1) as f32;
+        stats.minibatches_run = self.batches;
+    }
+}
+
 /// Owns the trainable networks and runs the PPO updates. The whole update runs on the GPU:
 /// minibatches are gathered from the GPU rollout and the losses computed by kernels; only the
 /// advantages and returns go up and a few statistics come back.
@@ -491,19 +551,19 @@ impl Learner {
         dv.stats.ensure(batches_per_epoch * SLOT);
         let mut host_stats = vec![0.0f32; batches_per_epoch * SLOT];
 
-        let mut sums = [CompSum::default(); 7];
-        let mut batches = 0u32;
+        let mut totals = UpdateTotals::default();
+        let mut rejected_policy = None;
         for epoch in 0..self.cfg.epochs {
             self.rng.shuffle(&mut self.order);
             dv.order.upload(&self.order);
             let mut epoch_kl = CompSum::default();
-            let mut epoch_batches = 0u32;
+            let mut epoch_samples = 0usize;
+            let mut stop_kl = None;
             let mut sizes = Vec::with_capacity(batches_per_epoch);
             let mut start = 0;
             while start < total {
                 let m = mb.min(total - start);
                 let slot = sizes.len() * SLOT;
-                sizes.push(m);
                 let idx = dv.order.at(start);
                 gops::gather_rows(&gpu, m, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
                 gops::gather_rows(&gpu, m, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
@@ -518,46 +578,66 @@ impl Learner {
                 gops::ppo_policy_loss_to(
                     &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
                 );
+                if self.cfg.kl_check_minibatch && self.cfg.target_kl.is_some() {
+                    let mut checked = [0.0f32; gops::POLICY_STATS];
+                    dv.stats.download_at(slot, &mut checked);
+                    let mean = |i: usize| CompSum { sum: checked[2 * i], comp: checked[2 * i + 1] }.value() / m as f32;
+                    let kl = mean(2);
+                    if !checked.iter().all(|v| v.is_finite()) || kl > 1.5 * self.cfg.target_kl.unwrap() {
+                        if !checked.iter().all(|v| v.is_finite()) {
+                            stats.notes.push("stopped PPO updates: non-finite loss statistics".into());
+                        }
+                        stop_kl = Some(kl);
+                        let entropy = mean(1);
+                        rejected_policy = Some(PolicyStats { loss: mean(0) - self.cfg.ent_coef * entropy, entropy, approx_kl: kl, clip_frac: mean(3) });
+                        // The rejected minibatch has not changed either network or Adam's clock.
+                        break;
+                    }
+                }
                 self.policy.train_step_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl);
 
                 let v = self.value.forward_dev(&dv.mb_obs, m).ptr();
                 gops::ppo_value_loss_to(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr(), v_stats);
                 self.value.train_step_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl);
+                sizes.push(m);
                 start += m;
             }
 
-            // One wait per epoch: the minibatch stats (also needed for the KL early stop)
+            // Fetch completed update statistics once per epoch. Optional pre-update KL checks
+            // above read only the policy statistics, before the backward/Adam work is queued.
             let n_stats = sizes.len() * SLOT;
             dv.stats.download(&mut host_stats[..n_stats]);
             for (j, &m) in sizes.iter().enumerate() {
                 let st = &host_stats[j * SLOT..(j + 1) * SLOT];
-                let inv_m = 1.0 / m as f32;
-                let sum = |k: usize| CompSum { sum: st[2 * k], comp: st[2 * k + 1] }.value();
-                let (surrogate, entropy, approx_kl, clip_frac) = (sum(0) * inv_m, sum(1) * inv_m, sum(2) * inv_m, sum(3) * inv_m);
-                let pg = st[gops::POLICY_STATS];
-                let vo = gops::POLICY_STATS + gops::NORM_CTL;
-                let vl = 0.5 * CompSum { sum: st[vo], comp: st[vo + 1] }.value() * inv_m;
-                let vg = st[vo + gops::VALUE_STATS];
-                let loss = surrogate - self.cfg.ent_coef * entropy;
-                for (s, x) in sums.iter_mut().zip([loss, entropy, approx_kl, clip_frac, vl, pg, vg]) {
-                    s.add(x);
-                }
-                epoch_kl.add(approx_kl);
-                batches += 1;
-                epoch_batches += 1;
+                totals.add(m, st);
+                epoch_kl.add_comp(CompSum { sum: st[4], comp: st[5] });
+                epoch_samples += m;
             }
             stats.epochs_run = epoch + 1;
+            let kl = stop_kl.unwrap_or_else(|| epoch_kl.value() / epoch_samples.max(1) as f32);
             if let Some(target) = self.cfg.target_kl {
-                if epoch_kl.value() / epoch_batches as f32 > 1.5 * target {
+                let stopped = stop_kl.is_some() || !kl.is_finite() || kl > 1.5 * target;
+                if let Some(schedule) = self.cfg.adaptive_policy_lr {
+                    let old_lr = self.policy.adam.lr;
+                    self.policy.adam.lr = schedule.next(old_lr, kl, target, stopped);
+                    if self.policy.adam.lr != old_lr {
+                        stats.notes.push(format!("policy LR {old_lr:.2e} -> {:.2e} (KL {kl:.4})", self.policy.adam.lr));
+                    }
+                }
+                if stopped {
+                    stats.kl_stopped = true;
+                    if self.cfg.kl_check_minibatch || !kl.is_finite() {
+                        stats.notes.push(format!("PPO stop with KL {kl:.4} after {} minibatch updates (limit {:.4})", totals.batches, 1.5 * target));
+                    }
                     break;
                 }
             }
         }
-        let mean = |s: CompSum| s.value() / batches.max(1) as f32;
-        stats.policy = PolicyStats { loss: mean(sums[0]), entropy: mean(sums[1]), approx_kl: mean(sums[2]), clip_frac: mean(sums[3]) };
-        stats.value_loss = mean(sums[4]);
-        stats.policy_grad_norm = mean(sums[5]);
-        stats.value_grad_norm = mean(sums[6]);
+        totals.write(self.cfg.ent_coef, stats);
+        if totals.batches == 0 {
+            if let Some(policy) = rejected_policy { stats.policy = policy; }
+        }
+        stats.policy_lr = self.policy.adam.lr;
         stats.explained_variance = r.explained_variance();
     }
 }
@@ -577,6 +657,14 @@ pub struct Trainer<E: VecEnv> {
 impl<E: VecEnv + Send> Trainer<E> {
     pub fn new(env: E, cfg: PpoConfig, gpu: &Arc<Gpu>) -> Self {
         let (n, d, a) = (env.num_agents(), env.obs_dim(), env.num_actions());
+        assert!(n > 0 && cfg.steps_per_iter > 0 && cfg.epochs > 0 && cfg.minibatch_size > 0, "PPO batch sizes and epochs must be positive");
+        assert!([cfg.policy_lr, cfg.value_lr].iter().all(|lr| lr.is_finite() && *lr >= 0.0), "learning rates must be finite and nonnegative");
+        assert!(cfg.target_kl.is_none_or(|v| v.is_finite() && v > 0.0), "target_kl must be positive and finite");
+        if let Some(lr) = cfg.adaptive_policy_lr {
+            assert!(cfg.target_kl.is_some(), "adaptive policy LR requires target_kl");
+            assert!(lr.min.is_finite() && lr.max.is_finite() && lr.min > 0.0 && lr.min <= cfg.policy_lr && cfg.policy_lr <= lr.max,
+                "adaptive LR bounds must be finite, positive, and contain policy_lr");
+        }
         let mut rng = Rng::new(cfg.seed);
         // Small policy output gain: near-uniform initial action distribution
         let policy_mlp = build_mlp(d, &cfg.policy_hidden, a, cfg.activation, 0.01, &mut rng);
@@ -727,7 +815,7 @@ impl<E: VecEnv + Send> Trainer<E> {
         stats.iter_secs = t0.elapsed().as_secs_f32();
         Self::episode_stats(&episodes_of_current, &mut stats);
         stats.reward_components = self.collector.env.reward_stats();
-        stats.notes = std::mem::take(&mut self.collector.notes);
+        stats.notes.extend(std::mem::take(&mut self.collector.notes));
         stats
     }
 
@@ -772,5 +860,84 @@ impl<E: VecEnv + Send> Trainer<E> {
                 (if greedy { crate::dist::argmax(&lp) } else { sample(&lp, &mut self.rng) }) as u32
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_minibatches_are_weighted_by_samples() {
+        let mut totals = UpdateTotals::default();
+        for (rows, loss, entropy, kl, mse, pg, vg) in [(3, 2.0, 4.0, 0.01, 4.0, 1.0, 2.0), (1, 10.0, 2.0, 0.1, 16.0, 3.0, 4.0)] {
+            let mut st = [0.0; SLOT];
+            st[0] = loss * rows as f32;
+            st[2] = entropy * rows as f32;
+            st[4] = kl * rows as f32;
+            st[6] = 1.0; // One clipped sample in each minibatch.
+            st[gops::POLICY_STATS] = pg;
+            let vo = gops::POLICY_STATS + gops::NORM_CTL;
+            st[vo] = mse * rows as f32;
+            st[vo + gops::VALUE_STATS] = vg;
+            totals.add(rows, &st);
+        }
+        let mut got = IterStats::default();
+        totals.write(0.0, &mut got);
+        assert_eq!(got.policy.loss, 4.0);
+        assert_eq!(got.policy.entropy, 3.5);
+        assert!((got.policy.approx_kl - 0.0325).abs() < 1e-7);
+        assert_eq!(got.policy.clip_frac, 0.5);
+        assert_eq!(got.value_loss, 3.5);
+        assert_eq!(got.policy_grad_norm, 2.0);
+        assert_eq!(got.value_grad_norm, 3.0);
+        assert_eq!(got.minibatches_run, 2);
+    }
+
+    #[test]
+    fn adaptive_lr_respects_kl_and_bounds() {
+        let schedule = AdaptiveLr { min: 1e-4, max: 3e-3 };
+        assert_eq!(schedule.next(1e-3, 0.001, 0.03, false), 1e-3 * 1.5);
+        assert_eq!(schedule.next(1e-3, 0.1, 0.03, false), 1e-3 / 1.5);
+        assert_eq!(schedule.next(1e-3, 0.03, 0.03, false), 1e-3);
+        assert_eq!(schedule.next(1e-3, 0.0, 0.03, false), 1e-3);
+        assert_eq!(schedule.next(1e-3, 0.01, 0.03, true), 1e-3 / 1.5);
+        assert_eq!(schedule.next(1e-3, f32::NAN, 0.03, false), 1e-3 / 1.5);
+        assert_eq!(schedule.next(3e-3, 0.001, 0.03, false), 3e-3);
+        assert_eq!(schedule.next(1e-4, 0.1, 0.03, false), 1e-4);
+    }
+
+    #[test]
+    fn kl_guard_rejects_before_either_optimizer_steps() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        for old_logp in [-4.0, f32::NAN] {
+            let cfg = PpoConfig {
+                steps_per_iter: 2, minibatch_size: 16, epochs: 3,
+                policy_hidden: vec![8], value_hidden: vec![8], policy_lr: 1e-3, value_lr: 1e-3,
+                normalize_obs: false, scale_rewards: false, target_kl: Some(0.01), kl_check_minibatch: true,
+                adaptive_policy_lr: Some(AdaptiveLr { min: 1e-4, max: 3e-3 }), ..PpoConfig::default()
+            };
+            let mut trainer = Trainer::new(crate::cartpole::CartPole::new(16, 4), cfg, &gpu);
+            let policy = trainer.learner.policy.to_cpu();
+            let value = trainer.learner.value.to_cpu();
+            let mut r = Rollout::new(2, 16);
+            r.advantages.fill(-1.0);
+            r.returns.fill(1.0);
+            let mut data = RolloutGpu::new(&gpu, 2, 16, 4);
+            data.logp.upload(&vec![old_logp; 32]);
+            let mut stats = IterStats::default();
+            trainer.learner.update(&r, &data, &mut stats);
+            assert!(stats.kl_stopped);
+            assert_eq!(stats.minibatches_run, 0);
+            assert_eq!(trainer.learner.policy.adam.state().2, 0);
+            assert_eq!(trainer.learner.value.adam.state().2, 0);
+            assert_eq!(trainer.learner.policy.to_cpu().params(), policy.params());
+            assert_eq!(trainer.learner.value.to_cpu().params(), value.params());
+            assert_eq!(stats.policy_lr, 1e-3 / 1.5);
+            assert_eq!(trainer.learner.value.adam.lr, 1e-3);
+        }
     }
 }

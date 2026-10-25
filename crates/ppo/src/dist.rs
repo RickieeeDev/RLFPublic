@@ -2,17 +2,17 @@
 
 use rlf_common::{CompSum, Rng};
 
-/// out = log_softmax(z) for one row: z - (max + ln Σ exp(z - max)). Subtracting the max keeps every
-/// exp in (0, 1], and the sum is compensated, so this is accurate for any logit range.
+/// out = (z - max) - ln Σ exp(z - max). Keep the normalization centered: adding the maximum
+/// back first can erase ln(sum) when all logits have a large common offset.
 pub fn log_softmax(z: &[f32], out: &mut [f32]) {
     let m = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut s = CompSum::default();
     for &v in z {
         s.add((v - m).exp());
     }
-    let lse = m + s.value().ln();
+    let log_sum = s.value().ln();
     for (o, &v) in out.iter_mut().zip(z) {
-        *o = v - lse;
+        *o = (v - m) - log_sum;
     }
 }
 
@@ -52,6 +52,22 @@ pub fn argmax(logp: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_softmax_preserves_representable_common_shifts() {
+        for z in [[0.0f32; 4], [0.0, 8.0, 16.0, 24.0]] {
+            let mut want = [0.0; 4];
+            log_softmax(&z, &mut want);
+            for offset in [-1e8f32, 1e8] {
+                // Multiples of eight remain representable at these offsets.
+                let shifted = z.map(|v| v + offset);
+                let mut got = [0.0; 4];
+                log_softmax(&shifted, &mut got);
+                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                assert!((got.iter().map(|v| v.exp()).sum::<f32>() - 1.0).abs() < 2.0 * f32::EPSILON);
+            }
+        }
+    }
 
     #[test]
     fn log_softmax_matches_exact_and_handles_extremes() {

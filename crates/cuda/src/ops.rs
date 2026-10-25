@@ -10,9 +10,9 @@ const BM: usize = 128;
 const BN_NARROW: usize = 64;
 const BN_WIDE: usize = 128;
 const THREADS: u32 = 256;
-/// k-split chunks are multiples of the kernels' flush length, so splitting never changes where
-/// the f32 partial sums are folded into the double word within a chunk
-const KC: usize = 128;
+/// Keep the split heuristic independent of the compensated flush length. Both kernel families
+/// use the same grid/latency policy; only the split boundaries are rounded to the chosen length.
+const MIN_K_PER_SPLIT: usize = 256;
 /// Shortest k for which a GEMM is split over k at all
 const MIN_K_TO_SPLIT: usize = 4096;
 /// Longest k range one GEMM block covers when the k-split path is taken. Measured on an RTX 5070 Ti
@@ -74,14 +74,24 @@ fn splits_for(gpu: &Gpu, m: usize, n: usize, k: usize, bn: usize) -> usize {
     // (measured on 2048 x 1024 x 1024, i.e. inference: 1 split runs 1.6x faster than 3), unless
     // the GPU would otherwise sit mostly idle (thin output layers: 16-32 blocks)
     let nearly_idle = blocks < (gpu.sm_count as usize).div_ceil(2);
-    if blocks >= target || k < 4 * KC || (k < MIN_K_TO_SPLIT && !nearly_idle) {
+    if blocks >= target || k < 2 * MIN_K_PER_SPLIT || (k < MIN_K_TO_SPLIT && !nearly_idle) {
         return 1;
     }
     // Also bound each block's share of k, so no block runs long: kernels from other streams
     // (e.g. latency-sensitive inference) can only start when running blocks finish
     let for_occupancy = target.div_ceil(blocks);
     let for_latency = k.div_ceil(MAX_K_PER_BLOCK);
-    for_occupancy.max(for_latency).min(k / (2 * KC)).max(1)
+    for_occupancy.max(for_latency).min(k / MIN_K_PER_SPLIT).max(1)
+}
+
+/// 256 products per compensated chunk by default. 128 retains the original GPU results;
+/// the faster mode changes rounding, while retaining the same tested FP64 error tolerances.
+fn gemm_kc() -> usize {
+    match std::env::var("RLF_GEMM_KC").as_deref() {
+        Ok("128") => 128,
+        Ok("256") | Err(std::env::VarError::NotPresent) => 256,
+        _ => panic!("RLF_GEMM_KC must be 128 or 256"),
+    }
 }
 
 /// Extra work fused into a GEMM's final step
@@ -143,17 +153,26 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
     let wide = use_wide(layout, n);
     let (bn, threads) = if wide { (BN_WIDE, 512) } else { (BN_NARROW, THREADS) };
     let splits = splits_for(gpu, m, n, k, bn);
-    let k_chunk = if splits == 1 { k.max(1) } else { k.div_ceil(splits).div_ceil(KC) * KC };
+    let kc = gemm_kc();
+    let k_chunk = if splits == 1 { k.max(1) } else { k.div_ceil(splits).div_ceil(kc) * kc };
     let splits = k.div_ceil(k_chunk).max(1);
-    let f = match (layout, wide) {
-        (Layout::Nt, false) => gpu.k.gemm_nt,
-        (Layout::Nn, false) => gpu.k.gemm_nn,
-        (Layout::Tn, false) => gpu.k.gemm_tn,
-        (Layout::Tt, false) => gpu.k.gemm_tt,
-        (Layout::Nt, true) => gpu.k.gemm_nt_w,
-        (Layout::Nn, true) => gpu.k.gemm_nn_w,
-        (Layout::Tn, true) => gpu.k.gemm_tn_w,
-        (Layout::Tt, true) => gpu.k.gemm_tt_w,
+    let f = match (layout, wide, kc) {
+        (Layout::Nt, false, 128) => gpu.k.gemm_nt,
+        (Layout::Nn, false, 128) => gpu.k.gemm_nn,
+        (Layout::Tn, false, 128) => gpu.k.gemm_tn,
+        (Layout::Tt, false, 128) => gpu.k.gemm_tt,
+        (Layout::Nt, true, 128) => gpu.k.gemm_nt_w,
+        (Layout::Nn, true, 128) => gpu.k.gemm_nn_w,
+        (Layout::Tn, true, 128) => gpu.k.gemm_tn_w,
+        (Layout::Tt, true, 128) => gpu.k.gemm_tt_w,
+        (Layout::Nt, false, _) => gpu.k.gemm_nt_k256,
+        (Layout::Nn, false, _) => gpu.k.gemm_nn_k256,
+        (Layout::Tn, false, _) => gpu.k.gemm_tn_k256,
+        (Layout::Tt, false, _) => gpu.k.gemm_tt_k256,
+        (Layout::Nt, true, _) => gpu.k.gemm_nt_w_k256,
+        (Layout::Nn, true, _) => gpu.k.gemm_nn_w_k256,
+        (Layout::Tn, true, _) => gpu.k.gemm_tn_w_k256,
+        (Layout::Tt, true, _) => gpu.k.gemm_tt_w_k256,
     };
     let row_blocks = m.div_ceil(BM);
     let grid = (n.div_ceil(bn) as u32, row_blocks as u32, splits as u32);

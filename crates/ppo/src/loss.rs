@@ -18,6 +18,24 @@ pub struct PolicyStats {
 
 const ROWS_PER_TASK: usize = 256;
 
+/// Schulman's nonnegative k3 estimator, exp(x) - 1 - x. Near zero, direct subtraction loses
+/// the entire KL signal in f32. On |x| <= 1/4 the series through x^7 has truncation error below
+/// f32 rounding; explicit FMAs match the CUDA implementation.
+#[inline]
+fn kl_from_log_ratio(x: f32) -> f32 {
+    if x.is_infinite() { return f32::INFINITY; }
+    if x.abs() <= 0.25 {
+        let p = x.mul_add(1.0 / 5040.0, 1.0 / 720.0);
+        let p = x.mul_add(p, 1.0 / 120.0);
+        let p = x.mul_add(p, 1.0 / 24.0);
+        let p = x.mul_add(p, 1.0 / 6.0);
+        let p = x.mul_add(p, 0.5);
+        (x * x) * p
+    } else {
+        x.exp_m1() - x
+    }
+}
+
 /// Loss L = mean_i[−min(r_i A_i, clip(r_i) A_i)] − ent_coef · mean_i[H_i], with
 /// r_i = exp(logπ(a_i) − logπ_old(a_i)). Writes dL/dlogits into `d_logits` (rows × n).
 ///
@@ -58,7 +76,7 @@ pub fn policy_loss(logits: &[f32], n: usize, actions: &[u32], old_logp: &[f32], 
 
                 acc[0].add(-surr1.min(surr2));
                 acc[1].add(h);
-                acc[2].add((ratio - 1.0) - log_ratio);
+                acc[2].add(kl_from_log_ratio(log_ratio));
                 acc[3].add(((ratio - 1.0).abs() > clip) as u8 as f32);
             }
             acc
@@ -91,6 +109,25 @@ pub fn value_loss(v: &[f32], target: &[f32], d_v: &mut [f32]) -> f32 {
 mod tests {
     use super::*;
     use rlf_common::Rng;
+
+    #[test]
+    fn kl_estimator_is_accurate_near_zero() {
+        for x in [-20.0f32, -1.0, -0.251, -0.25, -0.1, -1e-3, -1e-7, -1e-10, 0.0, 1e-10, 1e-7, 1e-3, 0.1, 0.25, 0.251, 1.0, 20.0] {
+            let y = x as f64;
+            let want = if y.abs() <= 0.25 {
+                let mut term = y * y / 2.0;
+                let mut sum = term;
+                for n in 3..=20 { term *= y / n as f64; sum += term; }
+                sum
+            } else { y.exp_m1() - y };
+            let got = kl_from_log_ratio(x);
+            assert!(got >= 0.0, "negative KL at {x}");
+            assert!((got as f64 - want).abs() <= 4.0 * f32::EPSILON as f64 * want.max(1e-30), "x={x}: {got:e} vs {want:e}");
+        }
+        assert_eq!(kl_from_log_ratio(f32::INFINITY), f32::INFINITY);
+        assert_eq!(kl_from_log_ratio(f32::NEG_INFINITY), f32::INFINITY);
+        assert!(kl_from_log_ratio(f32::NAN).is_nan());
+    }
 
     /// Same loss in f64 (test-only yardstick), for finite differences
     fn loss_f64(z: &[f64], n: usize, actions: &[u32], old: &[f32], adv: &[f32], clip: f64, ent: f64) -> f64 {

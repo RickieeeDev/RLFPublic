@@ -1,5 +1,6 @@
 //! CUDA backend: our own kernels (kernels/nn.cu) and driver API bindings. All math is f32 with the
-//! same double-word accumulation as the CPU backend, which it is tested against.
+//! same double-word accumulation as the CPU backend, which it is tested against. GPU GEMMs use
+//! 256-product chunks by default; RLF_GEMM_KC=128 restores the original rounding/chunk boundaries.
 
 pub mod driver;
 pub mod mlp;

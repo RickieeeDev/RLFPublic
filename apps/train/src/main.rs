@@ -11,9 +11,9 @@ use rlf_cuda::Gpu;
 use rlf_env::reward::*;
 use rlf_env::*;
 use rlf_nn::Activation;
-use rlf_ppo::{IterStats, PpoConfig, Trainer};
+use rlf_ppo::{AdaptiveLr, IterStats, PpoConfig, Trainer};
 use serde::Deserialize;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -146,6 +146,10 @@ struct Ppo {
     value_lr: f32,
     max_grad_norm: f32,
     target_kl: Option<f32>,
+    kl_check_minibatch: bool,
+    adaptive_policy_lr: bool,
+    policy_lr_min: Option<f32>,
+    policy_lr_max: Option<f32>,
     policy_hidden: Vec<usize>,
     value_hidden: Vec<usize>,
     activation: String,
@@ -171,6 +175,10 @@ impl Default for Ppo {
             value_lr: d.value_lr,
             max_grad_norm: d.max_grad_norm,
             target_kl: d.target_kl,
+            kl_check_minibatch: d.kl_check_minibatch,
+            adaptive_policy_lr: false,
+            policy_lr_min: None,
+            policy_lr_max: None,
             policy_hidden: d.policy_hidden,
             value_hidden: d.value_hidden,
             activation: "relu".into(),
@@ -313,12 +321,19 @@ fn summary(window: &[IterStats], elapsed: f32, total_steps: u64) -> String {
 
 fn append_csv(path: &Path, s: &IterStats) {
     let new = !path.exists();
+    const CONTROL_COLUMNS: &str = ",policy_lr,minibatches_run,kl_stopped";
+    // Resume old metric files without changing their schema. New runs include PPO controls.
+    let extended = new || std::fs::File::open(path).ok().is_some_and(|file| {
+        let mut header = String::new();
+        std::io::BufReader::new(file).read_line(&mut header).is_ok() && header.trim_end().ends_with(CONTROL_COLUMNS)
+    });
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
     if new {
         let mut h = String::from("iteration,total_steps,sps,collect_sps,consume_sps,iter_secs,collect_secs,collect_env_secs,collect_nn_secs,collect_norm_secs,collect_gpu_secs,collect_sample_secs,train_secs,episodes,mean_return,blue_return,mean_length,goals_blue,goals_orange,policy_loss,entropy,approx_kl,clip_frac,value_loss,explained_variance,epochs");
         for (name, _) in &s.reward_components {
             h.push_str(&format!(",reward_{name}"));
         }
+        h.push_str(CONTROL_COLUMNS);
         let _ = writeln!(f, "{h}");
     }
     let (collect_sps, consume_sps, sps) = speeds(s);
@@ -354,6 +369,7 @@ fn append_csv(path: &Path, s: &IterStats) {
     for (_, v) in &s.reward_components {
         row.push_str(&format!(",{v}"));
     }
+    if extended { row.push_str(&format!(",{},{},{}", s.policy_lr, s.minibatches_run, s.kl_stopped)); }
     let _ = writeln!(f, "{row}");
 }
 
@@ -418,6 +434,11 @@ fn main() {
         value_lr: p.value_lr,
         max_grad_norm: p.max_grad_norm,
         target_kl: p.target_kl,
+        kl_check_minibatch: p.kl_check_minibatch,
+        adaptive_policy_lr: p.adaptive_policy_lr.then_some(AdaptiveLr {
+            min: p.policy_lr_min.unwrap_or(p.policy_lr * 0.1),
+            max: p.policy_lr_max.unwrap_or(p.policy_lr * 3.0),
+        }),
         policy_hidden: p.policy_hidden.clone(),
         value_hidden: p.value_hidden.clone(),
         activation: parse_activation(&p.activation),

@@ -1,7 +1,8 @@
 //! Compiles kernels/*.cu into one fatbin (native SASS + PTX for newer GPUs) embedded by lib.rs.
 //!
 //! Env overrides: CUDA_PATH (toolkit), RLF_CUDA_ARCH (compute capability, default 120 = RTX 50xx),
-//! RLF_CCBIN (folder with the host compiler, cl.exe on Windows).
+//! RLF_CCBIN (folder with the host compiler, cl.exe on Windows), RLF_CUDA_PTXAS_VERBOSE=1
+//! (register/shared-memory/spill diagnostics; visible with cargo build -vv).
 //!
 //! Owns native linkage: the toolkit's static cuda.lib driver loader on Windows, libcuda.so on Linux.
 
@@ -68,6 +69,9 @@ fn main() {
         .arg(&src)
         .arg("-o")
         .arg(&out);
+    if env::var("RLF_CUDA_PTXAS_VERBOSE").as_deref() == Ok("1") {
+        cmd.args(["-Xptxas", "-v"]);
+    }
     if let Some(ccbin) = find_ccbin() {
         cmd.arg("-ccbin").arg(ccbin);
     }
@@ -83,4 +87,5 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=RLF_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=RLF_CCBIN");
+    println!("cargo:rerun-if-env-changed=RLF_CUDA_PTXAS_VERBOSE");
 }
