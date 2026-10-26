@@ -54,7 +54,8 @@ __device__ __forceinline__ float act_fwd(int code, float p, float x) {
 // of sum |a * b|; the host picks kc ~ sqrt(block k) and keeps block k <= 4096, so that is at most
 // 126 roundings (62 at k = 1024): never worse than folding 128-product chunks into a double word,
 // and with one register per output instead of two (these kernels are register-bound).
-// Partial sums of k slices are still combined in double words (gemm_reduce).
+// A k slice's sum is a plain f32 (no low word), so k-split partials are single floats; gemm_reduce
+// combines them in double words.
 //
 // C (M x N) = A' (M x K) . B' (K x N), where
 //   AT = false: A stored M x K (row-major), AT = true: A stored K x M
@@ -62,8 +63,8 @@ __device__ __forceinline__ float act_fwd(int code, float p, float x) {
 // Block tile BM x BNW; each thread computes TM x TNT outputs (TNT = 4: 64 columns with 256 threads or
 // 128 with 512; TNT = 8: 128 columns with 256 threads). A thread's columns come in groups of 4,
 // spaced BNW * 4 / TNT apart, so the B reads of a warp stay contiguous (no bank conflicts). Grid: (ceil(N / BNW), ceil(M / BM), splits); z slice covers k in
-// [z * k_chunk, ...). With part_hi != null the slice writes its double-word partial sums there
-// (layout [z][M][N]); otherwise it finishes the output:
+// [z * k_chunk, ...). With part != null the slice writes its partial sums there (layout [z][M][N]);
+// otherwise it finishes the output:
 //   v = act(acc + bias[col] + (accumulate ? old C : 0))
 //   if gy:     v *= act'(gy) for activation `gact` (from its output gy: the backward pass, fused;
 //              same operations as the act_backward kernel, so bit-identical to running it after)
@@ -80,15 +81,16 @@ __device__ __forceinline__ float act_grad(int code, float p, float y, float g) {
     }
 }
 
-// Final step of a GEMM block: either the double-word partial sums of a k slice, or the finished
-// output (bias, accumulate, activation, fused derivative) and the fused column sums. `scratch`:
-// at least 2 * (BM / TM) * BNW floats of shared memory that no thread reads any more.
+// Final step of a GEMM block: either the partial sums of a k slice, or the finished output (bias,
+// accumulate, activation, fused derivative) and the fused column sums. `scratch`: at least
+// 2 * (BM / TM) * BNW floats of shared memory that no thread reads any more.
 template <int BNW, int TNT, typename ColOf>
 __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C, const float *__restrict__ bias, int accumulate, int act, float act_p,
-                                            float *__restrict__ part_hi, float *__restrict__ part_lo, const float *__restrict__ gy, int gact,
-                                            float gact_p, float *__restrict__ cs_hi, float *__restrict__ cs_lo, float (&hi)[TM][TNT],
-                                            float (&lo)[TM][TNT], float *scratch, int tid, int tx, int ty, int row0, int col0, ColOf col_of) {
-    if (part_hi) {
+                                            float *__restrict__ part, const float *__restrict__ gy, int gact, float gact_p,
+                                            float *__restrict__ cs_hi, float *__restrict__ cs_lo, float (&hi)[TM][TNT], float (&lo)[TM][TNT],
+                                            float *scratch, int tid, int tx, int ty, int row0, int col0, ColOf col_of) {
+    if (part) {
+        // The slice's sum is exactly hi (its low word is zero)
 #pragma unroll
         for (int i = 0; i < TM; i++) {
             int r = row0 + ty * TM + i;
@@ -97,9 +99,7 @@ __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C,
             for (int j = 0; j < TNT; j++) {
                 int c = col0 + col_of(j);
                 if (c >= N) continue;
-                size_t po = (size_t)blockIdx.z * M * N + (size_t)r * N + c;
-                part_hi[po] = hi[i][j];
-                part_lo[po] = lo[i][j];
+                part[(size_t)blockIdx.z * M * N + (size_t)r * N + c] = hi[i][j];
             }
         }
         return;
@@ -150,9 +150,8 @@ __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C,
 template <bool AT, bool BT, int BNW, int NT, int TNT>
 __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__restrict__ A, const float *__restrict__ B, float *__restrict__ C,
                                           const float *__restrict__ bias, int accumulate, int act, float act_p, int k_chunk,
-                                          float *__restrict__ part_hi, float *__restrict__ part_lo, int va, int vb,
-                                          const float *__restrict__ gy, int gact, float gact_p, float *__restrict__ cs_hi, float *__restrict__ cs_lo,
-                                          int kc) {
+                                          float *__restrict__ part, int va, int vb, const float *__restrict__ gy, int gact, float gact_p,
+                                          float *__restrict__ cs_hi, float *__restrict__ cs_lo, int kc) {
     static_assert(BM / TM * (BNW / TNT) == NT, "thread layout must cover the tile");
     static_assert(TNT % 4 == 0, "columns per thread come in groups of 4");
     constexpr int CG = BNW * 4 / TNT;  // spacing of a thread's column groups
@@ -351,12 +350,12 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
 
     // The A tile memory is free after the last barrier of the main loop
     static_assert(2 * (BM / TM) * BNW <= 2 * BK * (BM + PAD), "column-sum scratch does not fit");
-    gemm_finish<BNW, TNT>(M, N, C, bias, accumulate, act, act_p, part_hi, part_lo, gy, gact, gact_p, cs_hi, cs_lo, hi, lo, &As[0][0][0], tid, tx, ty,
-                          row0, col0, col_of);
+    gemm_finish<BNW, TNT>(M, N, C, bias, accumulate, act, act_p, part, gy, gact, gact_p, cs_hi, cs_lo, hi, lo, &As[0][0][0], tid, tx, ty, row0, col0,
+                          col_of);
 }
 
-#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part_hi, float *part_lo, int va, int vb, const float *gy, int gact, float gact_p, float *cs_hi, float *cs_lo, int kc
-#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part_hi, part_lo, va, vb, gy, gact, gact_p, cs_hi, cs_lo, kc
+#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part, int va, int vb, const float *gy, int gact, float gact_p, float *cs_hi, float *cs_lo, int kc
+#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part, va, vb, gy, gact, gact_p, cs_hi, cs_lo, kc
 
 // 128 x 64 tiles, 256 threads, two blocks per SM (at most 128 registers per thread)
 extern "C" __global__ void __launch_bounds__(256, 2) gemm_nt(GEMM_ARGS) { gemm_body<false, false, 64, 256, 4>(GEMM_PASS); }
@@ -378,12 +377,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_tt_x(GEMM_ARGS) { gemm
 
 // Sums the k-split partials of each element (in split order, deterministic) and finishes like
 // gemm_body (without the fused column sums: the host runs col_sums afterwards in that case)
-extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *part_hi, const float *part_lo, float *C, const float *bias,
-                                       int accumulate, int act, float act_p, const float *gy, int gact, float gact_p) {
+extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *part, float *C, const float *bias, int accumulate, int act,
+                                       float act_p, const float *gy, int gact, float gact_p) {
     size_t n = (size_t)M * N;
     for (size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x; o < n; o += (size_t)gridDim.x * blockDim.x) {
         float h = 0.0f, l = 0.0f;
-        for (int z = 0; z < splits; z++) dw_add_dw(h, l, part_hi[(size_t)z * n + o], part_lo[(size_t)z * n + o]);
+        for (int z = 0; z < splits; z++) dw_add(h, l, part[(size_t)z * n + o]);
         if (bias) dw_add(h, l, bias[o % N]);
         if (accumulate) dw_add(h, l, C[o]);
         float v = act_fwd(act, act_p, __fadd_rn(h, l));

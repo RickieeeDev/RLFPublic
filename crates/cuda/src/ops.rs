@@ -213,7 +213,7 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         };
         gpu.launch(f, grid, threads, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(bias),
-            Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::I(k_chunk as i32), Arg::P(0), Arg::P(0), Arg::I(va), Arg::I(vb),
+            Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::I(k_chunk as i32), Arg::P(0), Arg::I(va), Arg::I(vb),
             Arg::P(gy), Arg::I(gcode), Arg::F(gp), Arg::P(ch), Arg::P(cl), Arg::I(kc as i32),
         ]);
         if let Some((out, acc)) = ep.col_sums {
@@ -222,15 +222,16 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
             ]);
         }
     } else {
-        s.ensure(splits * m * n);
-        let (ph, pl) = (s.hi.ptr(), s.lo.ptr());
+        // One float per slice and output: a slice's sum has no low word
+        s.hi.ensure(splits * m * n);
+        let part = s.hi.ptr();
         gpu.launch(f, grid, threads, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(0),
-            Arg::I(0), Arg::I(0), Arg::F(0.0), Arg::I(k_chunk as i32), Arg::P(ph), Arg::P(pl), Arg::I(va), Arg::I(vb),
+            Arg::I(0), Arg::I(0), Arg::F(0.0), Arg::I(k_chunk as i32), Arg::P(part), Arg::I(va), Arg::I(vb),
             Arg::P(0), Arg::I(0), Arg::F(0.0), Arg::P(0), Arg::P(0), Arg::I(kc as i32),
         ]);
         gpu.launch(gpu.k.gemm_reduce, grid_1d(gpu, m * n), THREADS, &[
-            Arg::I(m as i32), Arg::I(n as i32), Arg::I(splits as i32), Arg::P(ph), Arg::P(pl), Arg::P(c), Arg::P(bias),
+            Arg::I(m as i32), Arg::I(n as i32), Arg::I(splits as i32), Arg::P(part), Arg::P(c), Arg::P(bias),
             Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::P(gy), Arg::I(gcode), Arg::F(gp),
         ]);
         // The split path has no fused column sums: a separate pass over the finished output
