@@ -4,9 +4,8 @@
 //! inference-only copy of the networks, and the `Learner` owns the trainable networks. With
 //! `overlap` on, the next rollout is collected (CPU-heavy) while the current one is trained on
 //! (GPU-heavy), so an iteration costs max(collect, train) instead of their sum. The collected
-//! actions then come from the policy one update behind; this is correct for PPO because the
-//! stored log-probabilities are those of the policy that actually acted, which is exactly what
-//! the importance ratio needs.
+//! actions then come from the policy one update behind. Stored behavior log-probabilities give
+//! the correct action importance ratios, but policy lag remains; KL checks monitor policy drift.
 
 use crate::buffer::Rollout;
 use crate::dist::{log_softmax, sample};
@@ -36,8 +35,12 @@ pub struct PpoConfig {
     pub policy_lr: f32,
     pub value_lr: f32,
     pub max_grad_norm: f32,
-    /// Stop the epochs early when the approximate KL of an epoch exceeds 1.5 × this
+    /// Stop further updates when approximate KL exceeds 1.5 × this
     pub target_kl: Option<f32>,
+    /// Check KL before each optimizer update. False retains one check after each epoch.
+    pub kl_check_minibatch: bool,
+    /// Optional bounded policy learning-rate adaptation using target_kl; critic LR stays fixed.
+    pub adaptive_policy_lr: Option<AdaptiveLr>,
     pub policy_hidden: Vec<usize>,
     pub value_hidden: Vec<usize>,
     pub activation: Activation,
@@ -68,6 +71,8 @@ impl Default for PpoConfig {
             value_lr: 5e-4,
             max_grad_norm: 0.5,
             target_kl: Some(0.03),
+            kl_check_minibatch: false,
+            adaptive_policy_lr: None,
             policy_hidden: vec![512, 512],
             value_hidden: vec![512, 512],
             activation: Activation::Relu,
@@ -79,6 +84,25 @@ impl Default for PpoConfig {
             cuda_graphs: true,
             seed: 0,
         }
+    }
+}
+
+/// Bounds for a KL-adaptive policy learning rate (RSL-RL-style factors of 1.5). Adaptation runs
+/// once per epoch; an early stop also reduces the rate. This changes optimization, not precision.
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptiveLr {
+    pub min: f32,
+    pub max: f32,
+}
+
+impl AdaptiveLr {
+    fn next(self, lr: f32, kl: f32, target: f32, stopped: bool) -> f32 {
+        let next = if stopped || !kl.is_finite() || kl > 2.0 * target {
+            lr / 1.5
+        } else if kl > 0.0 && kl < 0.5 * target {
+            lr * 1.5
+        } else { lr };
+        next.clamp(self.min, self.max)
     }
 }
 
@@ -116,6 +140,11 @@ pub struct IterStats {
     pub policy_grad_norm: f32,
     pub value_grad_norm: f32,
     pub epochs_run: usize,
+    /// Completed policy + value minibatch updates (an early stop can interrupt an epoch)
+    pub minibatches_run: usize,
+    pub kl_stopped: bool,
+    /// Policy learning rate after this iteration's optional adaptation
+    pub policy_lr: f32,
     pub reward_components: Vec<(String, f32)>,
     /// One-off messages from this iteration (e.g. a feature that had to be switched off)
     pub notes: Vec<String>,
@@ -170,6 +199,11 @@ pub struct Collector<E: VecEnv> {
     value: Infer,
     gpu: Arc<Gpu>,
     input: DeviceBuffer<f32>,
+    /// Final observations normalized at truncation time. The critic stays fixed during the
+    /// rollout, so these can be evaluated together after stepping instead of synchronizing
+    /// a small value-network pass at every half-step.
+    bootstrap_obs: Vec<f32>,
+    bootstrap_rows: Vec<usize>,
     /// `buf.obs` always holds every agent's latest raw observation: each (partial) step
     /// overwrites only the stepped agents' rows
     buf: StepBuffers,
@@ -196,11 +230,6 @@ pub struct Collector<E: VecEnv> {
     /// Per-agent xoshiro256++ states (4 × u64 per agent)
     pub(crate) rng_dev: DeviceBuffer<u32>,
     episodes: Vec<EpisodeInfo>,
-    /// Truncated episodes of the rollout being collected: their final observations (normalized
-    /// with the statistics of that moment) and rollout index. V(final obs) is computed for all of
-    /// them in one batched pass after collection, instead of a blocking forward per step.
-    boot_obs: Vec<f32>,
-    boot_idx: Vec<usize>,
     gamma: f32,
     gae_lambda: f32,
     normalize_advantages: bool,
@@ -219,13 +248,31 @@ impl<E: VecEnv> Collector<E> {
         }
     }
 
-    /// Value of raw (unnormalized) observation rows
-    fn values_of_raw(&mut self, raw: &[f32], rows: usize) -> Vec<f32> {
-        let mut x = vec![0.0; raw.len()];
-        self.normalize_into(raw, &mut x);
-        self.input.ensure(x.len());
-        self.input.upload(&x);
-        self.value.forward(&self.input, rows).to_vec()
+    /// Completes time-limit bootstraps and returns the final step's next-state values. The
+    /// queued rows already have their historical normalization; only the last observations
+    /// use the current statistics. Chunking bounds the GPU activation memory.
+    fn complete_bootstraps(&mut self, rollout: &mut Rollout) -> Vec<f32> {
+        let (n, d) = (self.env.num_agents(), self.env.obs_dim());
+        let pending = self.bootstrap_rows.len();
+        let mut obs = std::mem::take(&mut self.bootstrap_obs);
+        debug_assert_eq!(obs.len(), pending * d);
+        obs.extend_from_slice(&self.buf.obs);
+        if let Some(norm) = &self.obs_norm { norm.apply_in_place(&mut obs[pending * d..]); }
+        let rows = pending + n;
+        // Round the staging capacity up so small changes in truncation counts do not allocate.
+        self.input.ensure(rows.min(VALUE_CHUNK).next_power_of_two().min(VALUE_CHUNK) * d);
+        let mut values = Vec::with_capacity(rows);
+        for chunk in obs.chunks(VALUE_CHUNK * d) {
+            self.input.upload(chunk);
+            values.extend_from_slice(self.value.forward(&self.input, chunk.len() / d));
+        }
+        for (&row, &value) in self.bootstrap_rows.iter().zip(&values) {
+            rollout.rewards[row] = self.gamma.mul_add(value, rollout.rewards[row]);
+        }
+        self.bootstrap_rows.clear();
+        obs.clear();
+        self.bootstrap_obs = obs;
+        values.split_off(pending)
     }
 
     pub fn sync_from(&mut self, policy: &Net, value: &Net) {
@@ -351,21 +398,17 @@ impl<E: VecEnv> Collector<E> {
         if let Some(s) = &mut self.reward_scaler {
             s.scale_range(start, &mut rewards[start..end], |i| term[start + i] != 0 || trunc[start + i] != 0);
         }
-        // Truncated episodes: remember the final state; γ·V(final state) is added to this step's
-        // reward after collection (see `bootstrap_truncated`)
+        // Snapshot the normalization now. Renormalizing these rows after collection would
+        // use newer statistics and change the time-limit targets.
         let o = t * n;
         let cut: Vec<usize> = (start..end).filter(|&i| self.buf.truncated[i] != 0).collect();
         if !cut.is_empty() {
-            let mut fin = Vec::with_capacity(cut.len() * d);
+            let first = self.bootstrap_obs.len();
             for &i in &cut {
-                fin.extend_from_slice(&self.buf.final_obs[i * d..(i + 1) * d]);
+                self.bootstrap_obs.extend_from_slice(&self.buf.final_obs[i * d..(i + 1) * d]);
+                self.bootstrap_rows.push(t * n + i);
             }
-            let first = self.boot_obs.len();
-            self.boot_obs.resize(first + fin.len(), 0.0);
-            let mut dst = std::mem::take(&mut self.boot_obs);
-            self.normalize_into(&fin, &mut dst[first..]);
-            self.boot_obs = dst;
-            self.boot_idx.extend(cut.iter().map(|&i| o + i));
+            if let Some(norm) = &self.obs_norm { norm.apply_in_place(&mut self.bootstrap_obs[first..]); }
         }
 
         r.rewards[o + start..o + end].copy_from_slice(&rewards[start..end]);
@@ -376,39 +419,16 @@ impl<E: VecEnv> Collector<E> {
         self.episodes.extend_from_slice(&self.buf.episodes);
     }
 
-    /// Adds γ·V(final obs) to the reward of every truncated step of the rollout, with one batched
-    /// value forward over all of them (same formula as folding it in right away, without blocking
-    /// the collection pipeline)
-    fn bootstrap_truncated(&mut self, r: &mut Rollout) {
-        if self.boot_idx.is_empty() {
-            return;
-        }
-        let d = self.env.obs_dim();
-        let rows = self.boot_idx.len();
-        self.input.ensure(rows * d);
-        self.input.upload(&self.boot_obs);
-        let mut v = vec![0.0f32; rows];
-        let mut start = 0;
-        while start < rows {
-            let m = VALUE_CHUNK.min(rows - start);
-            self.value.mlp.forward_from(self.input.at(start * d), m).download(&mut v[start..start + m]);
-            start += m;
-        }
-        for (&k, &vk) in self.boot_idx.iter().zip(&v) {
-            r.rewards[k] = self.gamma.mul_add(vk, r.rewards[k]);
-        }
-    }
-
     fn collect(&mut self, r: &mut Rollout, g: &mut RolloutGpu) {
         let n = self.env.num_agents();
         self.episodes.clear();
-        self.boot_obs.clear();
-        self.boot_idx.clear();
         self.env_secs = 0.0;
         self.infer_secs = 0.0;
         self.norm_secs = 0.0;
         self.gpu_secs = 0.0;
         self.sample_secs = 0.0;
+        self.bootstrap_obs.clear();
+        self.bootstrap_rows.clear();
         if self.obs_norm.is_none() {
             // Without normalization the kernel is the identity (mean 0, scale 1, no clipping)
             self.mean_host.fill(0.0);
@@ -456,10 +476,7 @@ impl<E: VecEnv> Collector<E> {
             start += rows;
         }
         g.values.download(&mut r.values);
-        self.bootstrap_truncated(r);
-        let raw = std::mem::take(&mut self.buf.obs);
-        let last = self.values_of_raw(&raw, n);
-        self.buf.obs = raw;
+        let last = self.complete_bootstraps(r);
         r.compute_gae(&last, self.gamma, self.gae_lambda);
         if self.normalize_advantages {
             r.normalize_advantages();
@@ -492,6 +509,37 @@ struct LearnerBuffers {
 /// Floats per minibatch in `LearnerBuffers::stats`: policy loss sums, policy norm control,
 /// value loss sums, value norm control
 const SLOT: usize = gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS + gops::NORM_CTL;
+
+/// Loss statistics are sample-weighted, while gradient norms describe optimizer steps.
+#[derive(Default)]
+struct UpdateTotals {
+    sums: [CompSum; 5],
+    norms: [CompSum; 2],
+    samples: usize,
+    batches: usize,
+}
+
+impl UpdateTotals {
+    fn add(&mut self, rows: usize, st: &[f32]) {
+        for k in 0..4 { self.sums[k].add_comp(CompSum { sum: st[2 * k], comp: st[2 * k + 1] }); }
+        let vo = gops::POLICY_STATS + gops::NORM_CTL;
+        self.sums[4].add_comp(CompSum { sum: st[vo], comp: st[vo + 1] });
+        self.norms[0].add(st[gops::POLICY_STATS]);
+        self.norms[1].add(st[vo + gops::VALUE_STATS]);
+        self.samples += rows;
+        self.batches += 1;
+    }
+
+    fn write(&self, ent_coef: f32, stats: &mut IterStats) {
+        let mean = |s: CompSum| s.value() / self.samples.max(1) as f32;
+        let entropy = mean(self.sums[1]);
+        stats.policy = PolicyStats { loss: mean(self.sums[0]) - ent_coef * entropy, entropy, approx_kl: mean(self.sums[2]), clip_frac: mean(self.sums[3]) };
+        stats.value_loss = 0.5 * mean(self.sums[4]);
+        stats.policy_grad_norm = self.norms[0].value() / self.batches.max(1) as f32;
+        stats.value_grad_norm = self.norms[1].value() / self.batches.max(1) as f32;
+        stats.minibatches_run = self.batches;
+    }
+}
 
 /// Owns the trainable networks and runs the PPO updates. The whole update runs on the GPU:
 /// minibatches are gathered from the GPU rollout and the losses computed by kernels; only the
@@ -532,19 +580,19 @@ impl Learner {
         dv.stats.ensure(batches_per_epoch * SLOT);
         let mut host_stats = vec![0.0f32; batches_per_epoch * SLOT];
 
-        let mut sums = [CompSum::default(); 7];
-        let mut batches = 0u32;
+        let mut totals = UpdateTotals::default();
+        let mut rejected_policy = None;
         for epoch in 0..self.cfg.epochs {
             self.rng.shuffle(&mut self.order);
             dv.order.upload(&self.order);
             let mut epoch_kl = CompSum::default();
-            let mut epoch_batches = 0u32;
+            let mut epoch_samples = 0usize;
+            let mut stop_kl = None;
             let mut sizes = Vec::with_capacity(batches_per_epoch);
             let mut start = 0;
             while start < total {
                 let m = mb.min(total - start);
                 let slot = sizes.len() * SLOT;
-                sizes.push(m);
                 let idx = dv.order.at(start);
                 gops::gather_rows(&gpu, m, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
                 gops::gather_rows(&gpu, m, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
@@ -559,46 +607,66 @@ impl Learner {
                 gops::ppo_policy_loss_to(
                     &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
                 );
+                if self.cfg.kl_check_minibatch && self.cfg.target_kl.is_some() {
+                    let mut checked = [0.0f32; gops::POLICY_STATS];
+                    dv.stats.download_at(slot, &mut checked);
+                    let mean = |i: usize| CompSum { sum: checked[2 * i], comp: checked[2 * i + 1] }.value() / m as f32;
+                    let kl = mean(2);
+                    if !checked.iter().all(|v| v.is_finite()) || kl > 1.5 * self.cfg.target_kl.unwrap() {
+                        if !checked.iter().all(|v| v.is_finite()) {
+                            stats.notes.push("stopped PPO updates: non-finite loss statistics".into());
+                        }
+                        stop_kl = Some(kl);
+                        let entropy = mean(1);
+                        rejected_policy = Some(PolicyStats { loss: mean(0) - self.cfg.ent_coef * entropy, entropy, approx_kl: kl, clip_frac: mean(3) });
+                        // The rejected minibatch has not changed either network or Adam's clock.
+                        break;
+                    }
+                }
                 self.policy.train_step_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl);
 
                 let v = self.value.forward_dev(&dv.mb_obs, m).ptr();
                 gops::ppo_value_loss_to(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr(), v_stats);
                 self.value.train_step_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl);
+                sizes.push(m);
                 start += m;
             }
 
-            // One wait per epoch: the minibatch stats (also needed for the KL early stop)
+            // Fetch completed update statistics once per epoch. Optional pre-update KL checks
+            // above read only the policy statistics, before the backward/Adam work is queued.
             let n_stats = sizes.len() * SLOT;
             dv.stats.download(&mut host_stats[..n_stats]);
             for (j, &m) in sizes.iter().enumerate() {
                 let st = &host_stats[j * SLOT..(j + 1) * SLOT];
-                let inv_m = 1.0 / m as f32;
-                let sum = |k: usize| CompSum { sum: st[2 * k], comp: st[2 * k + 1] }.value();
-                let (surrogate, entropy, approx_kl, clip_frac) = (sum(0) * inv_m, sum(1) * inv_m, sum(2) * inv_m, sum(3) * inv_m);
-                let pg = st[gops::POLICY_STATS];
-                let vo = gops::POLICY_STATS + gops::NORM_CTL;
-                let vl = 0.5 * CompSum { sum: st[vo], comp: st[vo + 1] }.value() * inv_m;
-                let vg = st[vo + gops::VALUE_STATS];
-                let loss = surrogate - self.cfg.ent_coef * entropy;
-                for (s, x) in sums.iter_mut().zip([loss, entropy, approx_kl, clip_frac, vl, pg, vg]) {
-                    s.add(x);
-                }
-                epoch_kl.add(approx_kl);
-                batches += 1;
-                epoch_batches += 1;
+                totals.add(m, st);
+                epoch_kl.add_comp(CompSum { sum: st[4], comp: st[5] });
+                epoch_samples += m;
             }
             stats.epochs_run = epoch + 1;
+            let kl = stop_kl.unwrap_or_else(|| epoch_kl.value() / epoch_samples.max(1) as f32);
             if let Some(target) = self.cfg.target_kl {
-                if epoch_kl.value() / epoch_batches as f32 > 1.5 * target {
+                let stopped = stop_kl.is_some() || !kl.is_finite() || kl > 1.5 * target;
+                if let Some(schedule) = self.cfg.adaptive_policy_lr {
+                    let old_lr = self.policy.adam.lr;
+                    self.policy.adam.lr = schedule.next(old_lr, kl, target, stopped);
+                    if self.policy.adam.lr != old_lr {
+                        stats.notes.push(format!("policy LR {old_lr:.2e} -> {:.2e} (KL {kl:.4})", self.policy.adam.lr));
+                    }
+                }
+                if stopped {
+                    stats.kl_stopped = true;
+                    if self.cfg.kl_check_minibatch || !kl.is_finite() {
+                        stats.notes.push(format!("PPO stop with KL {kl:.4} after {} minibatch updates (limit {:.4})", totals.batches, 1.5 * target));
+                    }
                     break;
                 }
             }
         }
-        let mean = |s: CompSum| s.value() / batches.max(1) as f32;
-        stats.policy = PolicyStats { loss: mean(sums[0]), entropy: mean(sums[1]), approx_kl: mean(sums[2]), clip_frac: mean(sums[3]) };
-        stats.value_loss = mean(sums[4]);
-        stats.policy_grad_norm = mean(sums[5]);
-        stats.value_grad_norm = mean(sums[6]);
+        totals.write(self.cfg.ent_coef, stats);
+        if totals.batches == 0 {
+            if let Some(policy) = rejected_policy { stats.policy = policy; }
+        }
+        stats.policy_lr = self.policy.adam.lr;
         stats.explained_variance = r.explained_variance();
     }
 }
@@ -618,6 +686,14 @@ pub struct Trainer<E: VecEnv> {
 impl<E: VecEnv + Send> Trainer<E> {
     pub fn new(env: E, cfg: PpoConfig, gpu: &Arc<Gpu>) -> Self {
         let (n, d, a) = (env.num_agents(), env.obs_dim(), env.num_actions());
+        assert!(n > 0 && cfg.steps_per_iter > 0 && cfg.epochs > 0 && cfg.minibatch_size > 0, "PPO batch sizes and epochs must be positive");
+        assert!([cfg.policy_lr, cfg.value_lr].iter().all(|lr| lr.is_finite() && *lr >= 0.0), "learning rates must be finite and nonnegative");
+        assert!(cfg.target_kl.is_none_or(|v| v.is_finite() && v > 0.0), "target_kl must be positive and finite");
+        if let Some(lr) = cfg.adaptive_policy_lr {
+            assert!(cfg.target_kl.is_some(), "adaptive policy LR requires target_kl");
+            assert!(lr.min.is_finite() && lr.max.is_finite() && lr.min > 0.0 && lr.min <= cfg.policy_lr && cfg.policy_lr <= lr.max,
+                "adaptive LR bounds must be finite, positive, and contain policy_lr");
+        }
         let mut rng = Rng::new(cfg.seed);
         // Small policy output gain: near-uniform initial action distribution
         let policy_mlp = build_mlp(d, &cfg.policy_hidden, a, cfg.activation, 0.01, &mut rng);
@@ -635,6 +711,8 @@ impl<E: VecEnv + Send> Trainer<E> {
             value: Infer::new(gpu, &value_mlp),
             gpu: gpu.clone(),
             input: DeviceBuffer::zeros(gpu, 0),
+            bootstrap_obs: Vec::new(),
+            bootstrap_rows: Vec::new(),
             buf,
             raw_host: HostBuffer::new(Some(gpu), n * d),
             mean_host: HostBuffer::new(Some(gpu), d),
@@ -653,8 +731,6 @@ impl<E: VecEnv + Send> Trainer<E> {
             inv_dev: DeviceBuffer::zeros(gpu, d),
             rng_dev: DeviceBuffer::from_slice(gpu, &rng_words),
             episodes: Vec::new(),
-            boot_obs: Vec::new(),
-            boot_idx: Vec::new(),
             gamma: cfg.gamma,
             gae_lambda: cfg.gae_lambda,
             normalize_advantages: cfg.normalize_advantages,
@@ -770,7 +846,7 @@ impl<E: VecEnv + Send> Trainer<E> {
         let current = self.spare.as_ref().expect("the rollout just trained on");
         Self::episode_stats(&current.0.episodes, &mut stats);
         stats.reward_components = current.0.reward_components.clone();
-        stats.notes = std::mem::take(&mut self.collector.notes);
+        stats.notes.extend(std::mem::take(&mut self.collector.notes));
         stats
     }
 
@@ -779,24 +855,27 @@ impl<E: VecEnv + Send> Trainer<E> {
         if episodes.is_empty() {
             return;
         }
-        let k = episodes.len() as f32;
         let (mut ret, mut len, mut blue) = (CompSum::default(), CompSum::default(), CompSum::default());
-        let mut n_blue = 0u32;
+        let (mut n_full, mut n_blue) = (0u32, 0u32);
         for e in episodes {
+            // Every end event contributes to reset/goal counts. Only complete episodes
+            // contribute to return/length means, so warm-up cannot contaminate them.
+            match e.scored_by {
+                Some(Team::Blue) => stats.goals_blue += 1,
+                Some(Team::Orange) => stats.goals_orange += 1,
+                None => {}
+            }
+            if e.partial { continue; }
+            n_full += 1;
             ret.add(e.mean_return);
             len.add(e.length as f32);
             if let Some(b) = e.blue_return {
                 blue.add(b);
                 n_blue += 1;
             }
-            match e.scored_by {
-                Some(Team::Blue) => stats.goals_blue += 1,
-                Some(Team::Orange) => stats.goals_orange += 1,
-                None => {}
-            }
         }
-        stats.mean_episode_return = Some(ret.value() / k);
-        stats.mean_episode_length = Some(len.value() / k);
+        stats.mean_episode_return = (n_full > 0).then(|| ret.value() / n_full as f32);
+        stats.mean_episode_length = (n_full > 0).then(|| len.value() / n_full as f32);
         stats.mean_blue_return = (n_blue > 0).then(|| blue.value() / n_blue as f32);
     }
 
@@ -821,35 +900,209 @@ impl<E: VecEnv + Send> Trainer<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cartpole::CartPole;
 
-    /// The deferred bootstrap adds exactly γ·V(final obs) to every truncated step's reward, with V
-    /// from an independent CPU forward of the same value network
     #[test]
-    fn deferred_bootstrap_adds_value_of_final_state() {
+    fn partial_warmup_episodes_count_ends_but_not_return_means() {
+        let partial = EpisodeInfo { mode: rlf_env::GameMode::Soccar, env: 0, length: 100, mean_return: 100.0, blue_return: Some(100.0), scored_by: Some(Team::Blue), truncated: false, partial: true };
+        let full = EpisodeInfo { length: 8, mean_return: 2.0, blue_return: Some(3.0), scored_by: None, partial: false, ..partial };
+        let mut stats = IterStats::default();
+        Trainer::<crate::cartpole::CartPole>::episode_stats(&[partial, full], &mut stats);
+        assert_eq!((stats.episodes, stats.goals_blue), (2, 1));
+        assert_eq!((stats.mean_episode_return, stats.mean_episode_length, stats.mean_blue_return), (Some(2.0), Some(8.0), Some(3.0)));
+        let mut stats = IterStats::default();
+        Trainer::<crate::cartpole::CartPole>::episode_stats(&[partial], &mut stats);
+        assert_eq!(stats.episodes, 1);
+        assert!(stats.mean_episode_return.is_none() && stats.mean_episode_length.is_none());
+    }
+
+    struct BootstrapEnv { ticks: [usize; 6] }
+
+    impl VecEnv for BootstrapEnv {
+        fn num_agents(&self) -> usize { 6 }
+        fn obs_dim(&self) -> usize { 1 }
+        fn num_actions(&self) -> usize { 2 }
+        fn new_buffers(&self) -> StepBuffers {
+            StepBuffers { obs: vec![0.0; 6], final_obs: vec![0.0; 6], rewards: vec![0.0; 6], terminated: vec![0; 6], truncated: vec![0; 6], episodes: Vec::new() }
+        }
+        fn reset(&mut self, obs: &mut [f32]) {
+            self.ticks.fill(0);
+            for (i, v) in obs.iter_mut().enumerate() { *v = i as f32 + 1.0; }
+        }
+        fn step(&mut self, actions: &[u32], buf: &mut StepBuffers) { self.step_range(0, 6, actions, buf); }
+        fn split_point(&self) -> Option<usize> { Some(3) }
+        fn step_range(&mut self, start: usize, end: usize, _actions: &[u32], buf: &mut StepBuffers) {
+            buf.episodes.clear();
+            for i in start..end {
+                self.ticks[i] += 1;
+                let final_obs = self.ticks[i] as f32 * 10.0 + i as f32;
+                buf.final_obs[i] = final_obs;
+                buf.truncated[i] = (i % 3 == 0) as u8;
+                buf.terminated[i] = (i % 3 == 1) as u8;
+                buf.obs[i] = if i % 3 == 2 { final_obs } else { -final_obs };
+                buf.rewards[i] = 1.0 + i as f32 * 0.25;
+            }
+        }
+    }
+
+    #[test]
+    fn batched_bootstraps_keep_historical_normalization_and_gae() {
         let gpu = match Gpu::new(0) {
             Ok(g) => g,
             Err(e) => return println!("skipping: no CUDA GPU ({e})"),
         };
-        // Episodes of 10 steps, so most of them end by truncation; unscaled rewards (always 1)
-        let mut env = CartPole::new(32, 3);
-        env.max_steps = 10;
-        let cfg = PpoConfig { steps_per_iter: 64, scale_rewards: false, overlap: false, policy_hidden: vec![32], value_hidden: vec![32], ..PpoConfig::default() };
-        let mut t = Trainer::new(env, cfg, &gpu);
-        let (mut r, mut g) = t.spare.take().unwrap();
-        t.collector.collect(&mut r, &mut g);
-        let (idx, obs) = (t.collector.boot_idx.clone(), t.collector.boot_obs.clone());
-        assert!(idx.len() > 50, "expected many truncations, got {}", idx.len());
+        for normalize in [false, true] {
+            for pipeline in [false, true] {
+                for scale_rewards in [false, true] {
+                    let cfg = PpoConfig { steps_per_iter: 3, policy_hidden: vec![], value_hidden: vec![], normalize_obs: normalize, scale_rewards, ..PpoConfig::default() };
+                    let mut trainer = Trainer::new(BootstrapEnv { ticks: [0; 6] }, cfg, &gpu);
+                    let c = &mut trainer.collector;
+                    // An affine critic makes the reference independent of GPU tiling/batch size.
+                    c.value.mlp.params.upload(&[2.0, 1.0]);
+                    let mut rollout = Rollout::new(3, 6);
+                    let mut reference = Rollout::new(3, 6);
+                    for t in 0..3 {
+                        let ranges = if pipeline { vec![(0, 3, 0), (3, 3, 1)] } else { vec![(0, 6, 0)] };
+                        for (start, len, slot) in ranges {
+                            if let Some(norm) = &mut c.obs_norm {
+                                let observed: Vec<f32> = (start..start + len).map(|i| (t * 40 + i + 1) as f32).collect();
+                                norm.update(&observed, len);
+                            }
+                            c.finish(&mut rollout, t, start, len, slot);
+                            for i in start..start + len {
+                                let k = t * 6 + i;
+                                reference.rewards[k] = rollout.rewards[k];
+                                reference.dones[k] = rollout.dones[k];
+                                if c.buf.truncated[i] != 0 {
+                                    let mut normalized = [0.0];
+                                    c.normalize_into(&c.buf.final_obs[i..i + 1], &mut normalized);
+                                    let v = 2.0f32.mul_add(normalized[0], 1.0);
+                                    reference.rewards[k] = c.gamma.mul_add(v, reference.rewards[k]);
+                                }
+                            }
+                        }
+                    }
+                    // Make the final statistics very different; queued terminal states must keep
+                    // their original normalization, while the last observations use the new one.
+                    if let Some(norm) = &mut c.obs_norm { norm.update(&[10000.0, -10000.0], 2); }
+                    let mut normalized_last = vec![0.0; 6];
+                    c.normalize_into(&c.buf.obs, &mut normalized_last);
+                    let want_last: Vec<f32> = normalized_last.iter().map(|&x| 2.0f32.mul_add(x, 1.0)).collect();
+                    let last = c.complete_bootstraps(&mut rollout);
+                    assert_eq!(last, want_last);
+                    assert_eq!(rollout.rewards, reference.rewards, "normalize={normalize} pipeline={pipeline} scale={scale_rewards}");
+                    assert!(c.bootstrap_obs.is_empty() && c.bootstrap_rows.is_empty());
+                    c.complete_bootstraps(&mut rollout);
+                    assert_eq!(rollout.rewards, reference.rewards, "bootstrap was added twice");
+                    rollout.compute_gae(&last, c.gamma, c.gae_lambda);
+                    reference.compute_gae(&want_last, c.gamma, c.gae_lambda);
+                    assert_eq!(rollout.advantages, reference.advantages);
+                    assert_eq!(rollout.returns, reference.returns);
+                }
+            }
+        }
+    }
 
-        let value = t.learner.value.to_cpu();
-        let mut ws = rlf_nn::Workspace::default();
-        let v = value.forward(&obs, idx.len(), &mut ws).to_vec();
-        let gamma = t.cfg.gamma;
-        for (k, (&i, &vi)) in idx.iter().zip(&v).enumerate() {
-            let want = gamma.mul_add(vi, 1.0);
-            let got = r.rewards[i];
-            assert!((got - want).abs() <= 1e-5 * (1.0 + want.abs()), "truncation {k} (rollout index {i}): reward {got}, want {want}");
-            assert_eq!(r.dones[i], 1, "a truncated step must end its episode");
+    #[test]
+    fn batched_bootstraps_cross_value_chunk_boundary() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        // Two agents truncate each step: leave a partial final chunk containing both
+        // bootstrap rows and the six final observations.
+        let steps = VALUE_CHUNK / 2 + 1;
+        let cfg = PpoConfig { steps_per_iter: steps, policy_hidden: vec![], value_hidden: vec![], normalize_obs: false, scale_rewards: false, ..PpoConfig::default() };
+        let mut trainer = Trainer::new(BootstrapEnv { ticks: [0; 6] }, cfg, &gpu);
+        let c = &mut trainer.collector;
+        c.value.mlp.params.upload(&[2.0, 1.0]);
+        let mut rollout = Rollout::new(steps, 6);
+        for t in 0..steps { c.finish(&mut rollout, t, 0, 6, 0); }
+        let last = c.complete_bootstraps(&mut rollout);
+        for t in 0..steps {
+            for i in 0..6 {
+                let reward = 1.0 + i as f32 * 0.25;
+                let want = if i % 3 == 0 {
+                    let value = 2.0f32.mul_add((t + 1) as f32 * 10.0 + i as f32, 1.0);
+                    c.gamma.mul_add(value, reward)
+                } else { reward };
+                assert_eq!(rollout.rewards[t * 6 + i], want);
+            }
+        }
+        let want_last: Vec<f32> = c.buf.obs.iter().map(|&x| 2.0f32.mul_add(x, 1.0)).collect();
+        assert_eq!(last, want_last);
+    }
+
+    #[test]
+    fn partial_minibatches_are_weighted_by_samples() {
+        let mut totals = UpdateTotals::default();
+        for (rows, loss, entropy, kl, mse, pg, vg) in [(3, 2.0, 4.0, 0.01, 4.0, 1.0, 2.0), (1, 10.0, 2.0, 0.1, 16.0, 3.0, 4.0)] {
+            let mut st = [0.0; SLOT];
+            st[0] = loss * rows as f32;
+            st[2] = entropy * rows as f32;
+            st[4] = kl * rows as f32;
+            st[6] = 1.0; // One clipped sample in each minibatch.
+            st[gops::POLICY_STATS] = pg;
+            let vo = gops::POLICY_STATS + gops::NORM_CTL;
+            st[vo] = mse * rows as f32;
+            st[vo + gops::VALUE_STATS] = vg;
+            totals.add(rows, &st);
+        }
+        let mut got = IterStats::default();
+        totals.write(0.0, &mut got);
+        assert_eq!(got.policy.loss, 4.0);
+        assert_eq!(got.policy.entropy, 3.5);
+        assert!((got.policy.approx_kl - 0.0325).abs() < 1e-7);
+        assert_eq!(got.policy.clip_frac, 0.5);
+        assert_eq!(got.value_loss, 3.5);
+        assert_eq!(got.policy_grad_norm, 2.0);
+        assert_eq!(got.value_grad_norm, 3.0);
+        assert_eq!(got.minibatches_run, 2);
+    }
+
+    #[test]
+    fn adaptive_lr_respects_kl_and_bounds() {
+        let schedule = AdaptiveLr { min: 1e-4, max: 3e-3 };
+        assert_eq!(schedule.next(1e-3, 0.001, 0.03, false), 1e-3 * 1.5);
+        assert_eq!(schedule.next(1e-3, 0.1, 0.03, false), 1e-3 / 1.5);
+        assert_eq!(schedule.next(1e-3, 0.03, 0.03, false), 1e-3);
+        assert_eq!(schedule.next(1e-3, 0.0, 0.03, false), 1e-3);
+        assert_eq!(schedule.next(1e-3, 0.01, 0.03, true), 1e-3 / 1.5);
+        assert_eq!(schedule.next(1e-3, f32::NAN, 0.03, false), 1e-3 / 1.5);
+        assert_eq!(schedule.next(3e-3, 0.001, 0.03, false), 3e-3);
+        assert_eq!(schedule.next(1e-4, 0.1, 0.03, false), 1e-4);
+    }
+
+    #[test]
+    fn kl_guard_rejects_before_either_optimizer_steps() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        for old_logp in [-4.0, f32::NAN] {
+            let cfg = PpoConfig {
+                steps_per_iter: 2, minibatch_size: 16, epochs: 3,
+                policy_hidden: vec![8], value_hidden: vec![8], policy_lr: 1e-3, value_lr: 1e-3,
+                normalize_obs: false, scale_rewards: false, target_kl: Some(0.01), kl_check_minibatch: true,
+                adaptive_policy_lr: Some(AdaptiveLr { min: 1e-4, max: 3e-3 }), ..PpoConfig::default()
+            };
+            let mut trainer = Trainer::new(crate::cartpole::CartPole::new(16, 4), cfg, &gpu);
+            let policy = trainer.learner.policy.to_cpu();
+            let value = trainer.learner.value.to_cpu();
+            let mut r = Rollout::new(2, 16);
+            r.advantages.fill(-1.0);
+            r.returns.fill(1.0);
+            let mut data = RolloutGpu::new(&gpu, 2, 16, 4);
+            data.logp.upload(&vec![old_logp; 32]);
+            let mut stats = IterStats::default();
+            trainer.learner.update(&r, &data, &mut stats);
+            assert!(stats.kl_stopped);
+            assert_eq!(stats.minibatches_run, 0);
+            assert_eq!(trainer.learner.policy.adam.state().2, 0);
+            assert_eq!(trainer.learner.value.adam.state().2, 0);
+            assert_eq!(trainer.learner.policy.to_cpu().params(), policy.params());
+            assert_eq!(trainer.learner.value.to_cpu().params(), value.params());
+            assert_eq!(stats.policy_lr, 1e-3 / 1.5);
+            assert_eq!(trainer.learner.value.adam.lr, 1e-3);
         }
     }
 }

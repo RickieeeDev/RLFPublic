@@ -89,6 +89,148 @@ fn gemm_all_layouts_match_f64_reference() {
     }
 }
 
+/// GEMMs must reproduce their summation exactly: per output, ordered FP32 FMAs over chunks of
+/// kc products (the smallest power of two >= 16 with kc^2 >= k), each chunk added to a plain f32
+/// running sum, then bias and old C added as a double word. Includes short pipelines, tails,
+/// misaligned slices, and bias + accumulation rounding.
+#[test]
+fn gemm_preserves_ordered_f32_bits() {
+    let Some(g) = gpu() else { return };
+    let mut scratch = Scratch::new(&g);
+    let mut rng = Rng::new(43);
+    // k < 512 keeps these on the unsplit path, independent of the GPU's SM count.
+    let shapes = [(1, 1, 0), (3, 5, 1), (17, 13, 15), (17, 13, 16), (129, 65, 17), (35, 36, 32),
+        (129, 65, 47), (129, 65, 48), (129, 65, 49), (19, 16, 127), (129, 65, 128), (33, 1024, 129),
+        (33, 65, 255), (33, 65, 256), (67, 132, 257), (33, 65, 511)];
+    let guard = f32::from_bits(0x4a55aa55);
+    for layout in [Layout::Nt, Layout::Nn, Layout::Tn, Layout::Tt] {
+        for (m, n, k) in shapes {
+            let a = rand_vec(&mut rng, m * k, 1.0);
+            let b = rand_vec(&mut rng, n * k, 1.0);
+            let bias = rand_vec(&mut rng, n, 0.1);
+            let c0 = rand_vec(&mut rng, m * n, 0.1);
+            let mut kc = 16;
+            while kc * kc < k {
+                kc *= 2;
+            }
+            let mut want = Vec::with_capacity(m * n);
+            for r in 0..m {
+                for col in 0..n {
+                    let (mut hi, mut acc) = (0.0f32, 0.0f32);
+                    for p in 0..k {
+                        acc = a_at(layout, &a, m, k, r, p).mul_add(b_at(layout, &b, n, k, p, col), acc);
+                        if (p + 1) % kc == 0 {
+                            hi += acc;
+                            acc = 0.0;
+                        }
+                    }
+                    let mut sum = rlf_common::CompSum { sum: hi + acc, comp: 0.0 };
+                    sum.add(bias[col]);
+                    sum.add(c0[r * n + col]);
+                    want.push(sum.value().to_bits());
+                }
+            }
+            for offset in [0, 1] {
+                let upload = |data: &[f32]| {
+                    let mut padded = vec![guard; offset];
+                    padded.extend_from_slice(data);
+                    padded.extend_from_slice(&[guard; 4]);
+                    DeviceBuffer::from_slice(&g, &padded)
+                };
+                let (da, db, dc, dbias) = (upload(&a), upload(&b), upload(&c0), upload(&bias));
+                ops::gemm(&g, &mut scratch, layout, m, n, k, da.at(offset), db.at(offset), dc.at(offset), Some(dbias.at(offset)), true, Activation::Identity);
+                let got = dc.to_vec();
+                for (i, (&actual, &expected)) in got[offset..offset + m * n].iter().zip(&want).enumerate() {
+                    assert_eq!(actual.to_bits(), expected, "{layout:?} {m}x{n}x{k}, offset {offset}, output {i}");
+                }
+                assert!(got[..offset].iter().chain(&got[offset + m * n..]).all(|v| v.to_bits() == guard.to_bits()), "output guard overwritten");
+            }
+        }
+    }
+}
+
+/// Check training-sized matrices against FP64, including all-positive sums and transposition
+/// tails. The tolerance is the same as the small GEMM tests.
+#[test]
+fn large_short_k_gemms_match_f64_reference() {
+    let Some(g) = gpu() else { return };
+    let mut scratch = Scratch::new(&g);
+    let mut rng = Rng::new(47);
+    for layout in [Layout::Nt, Layout::Nn] {
+        for &(m, n, k, positive) in &[(8192, 128, 128, false), (8193, 131, 129, false), (8192, 128, 1024, true), (8192, 128, 1024, false)] {
+            let a: Vec<f32> = (0..m * k).map(|_| if positive { rng.range_f32(0.5, 1.5) } else { rng.range_f32(-1.0, 1.0) }).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| if positive { rng.range_f32(0.5, 1.5) } else { rng.range_f32(-1.0, 1.0) }).collect();
+            let bias = rand_vec(&mut rng, n, 0.1);
+            let (da, db, dbias) = (DeviceBuffer::from_slice(&g, &a), DeviceBuffer::from_slice(&g, &b), DeviceBuffer::from_slice(&g, &bias));
+            let c = DeviceBuffer::<f32>::zeros(&g, m * n);
+            ops::gemm(&g, &mut scratch, layout, m, n, k, da.ptr(), db.ptr(), c.ptr(), Some(dbias.ptr()), false, Activation::Identity);
+            let first = c.to_vec();
+            ops::gemm(&g, &mut scratch, layout, m, n, k, da.ptr(), db.ptr(), c.ptr(), Some(dbias.ptr()), false, Activation::Identity);
+            assert!(first.iter().zip(c.to_vec()).all(|(a, b)| a.to_bits() == b.to_bits()), "{layout:?}: repeated GEMM differs");
+            for r in [0, 1, 31, 32, 63, 127, 128, m / 2, m - 2, m - 1] {
+                for col in 0..n {
+                    let (mut want, mut scale) = (bias[col] as f64, (bias[col] as f64).abs());
+                    for p in 0..k {
+                        let term = a_at(layout, &a, m, k, r, p) as f64 * b_at(layout, &b, n, k, p, col) as f64;
+                        want += term;
+                        scale += term.abs();
+                    }
+                    let error = (first[r * n + col] as f64 - want).abs();
+                    assert!(error <= 4.0 * f32::EPSILON as f64 * scale.max(1e-30), "{layout:?} {m}x{n}x{k} positive={positive} ({r},{col}): {error:e}, scale {scale:e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn large_mlp_forward_and_backward_match_cpu() {
+    let Some(g) = gpu() else { return };
+    let mut rng = Rng::new(49);
+    let batch = 8192;
+    let mlp = random_mlp(&mut rng, &[128, 256, 128], Activation::LeakyRelu(0.01), Activation::Identity);
+    let x = rand_vec(&mut rng, batch * 128, 1.0);
+    let d = rand_vec(&mut rng, batch * 128, 0.01);
+    let mut ws = Workspace::default();
+    let cpu = mlp.forward(&x, batch, &mut ws).to_vec();
+    let mut cpu_grads = vec![0.0; mlp.num_params()];
+    mlp.backward(&mut ws, &d, &mut cpu_grads, false, false);
+    let mut gm = GpuMlp::from_cpu(&g, &mlp);
+    let (dx, dd) = (DeviceBuffer::from_slice(&g, &x), DeviceBuffer::from_slice(&g, &d));
+    let got = gm.forward(&dx, batch).to_vec();
+    let mut grads = DeviceBuffer::zeros(&g, gm.num_params());
+    gm.backward(&dd, &mut grads, false);
+    let (eo, eg) = (max_rel(&got, &cpu), max_rel(&grads.to_vec(), &cpu_grads));
+    println!("large MLP: output error {eo:e}, gradient error {eg:e}");
+    assert!(eo < 1e-5 && eg < 1e-5, "large MLP disagrees with CPU: output {eo:e}, gradients {eg:e}");
+}
+
+#[test]
+fn large_gemm_graph_capture_and_thread_cleanup() {
+    let Some(g) = gpu() else { return };
+    let mut rng = Rng::new(51);
+    let (m, n, k) = (8192, 128, 1024);
+    let a = DeviceBuffer::from_slice(&g, &rand_vec(&mut rng, m * k, 1.0));
+    let b = DeviceBuffer::from_slice(&g, &rand_vec(&mut rng, k * n, 1.0));
+    let c = DeviceBuffer::<f32>::zeros(&g, m * n);
+    let sums = DeviceBuffer::<f32>::zeros(&g, n);
+    for _ in 0..3 {
+        std::thread::scope(|scope| scope.spawn(|| {
+            let mut scratch = Scratch::new(&g);
+            let ep = ops::Epilogue { grad_of: None, col_sums: Some((sums.ptr(), false)) };
+            ops::gemm_ex(&g, &mut scratch, Layout::Nn, m, n, k, a.ptr(), b.ptr(), c.ptr(), None, false, Activation::Identity, ep);
+            g.sync();
+            let graph = g.capture(|| ops::gemm_ex(&g, &mut scratch, Layout::Nn, m, n, k, a.ptr(), b.ptr(), c.ptr(), None, false, Activation::Identity, ep)).unwrap();
+            graph.launch();
+            let first = c.to_vec();
+            graph.launch();
+            assert!(first.iter().zip(c.to_vec()).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }).join().unwrap());
+    }
+    // The original thread/context remains usable after the worker streams and workspaces drop.
+    assert!(c.to_vec().iter().all(|v| v.is_finite()));
+}
+
 #[test]
 fn gemm_long_k_stays_precise() {
     let Some(g) = gpu() else { return };

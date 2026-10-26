@@ -23,6 +23,82 @@ fn default_components() -> EnvComponents {
     components(Box::new(reward), vec![Box::new(GoalScored), Box::new(Timeout::new(300))], Box::new(KickoffSetter))
 }
 
+#[derive(Clone)]
+struct ConstantReward;
+impl RewardFn for ConstantReward {
+    fn name(&self) -> &str { "constant" }
+    fn compute(&mut self, _: &GameState, _: &ModeInfo, out: &mut [f32]) { out.fill(1.0); }
+}
+
+struct PassiveActions;
+impl ActionParser for PassiveActions {
+    fn num_actions(&self) -> usize { 1 }
+    fn parse(&self, _: u32, _: &GameState, _: usize) -> rocketsim::CarControls { rocketsim::CarControls::default() }
+}
+
+#[test]
+fn staggered_startup_advances_real_state_and_preserves_episode_semantics() {
+    for (horizon, stride, timeout) in [(8, 2, 8), (13, 4, 3)] {
+        let make = || {
+            let mut c = components(Box::new(CombinedReward::new(vec![(Box::new(ConstantReward), 1.0)])), vec![Box::new(Timeout::new(timeout))], Box::new(KickoffSetter));
+            c.actions = Arc::new(PassiveActions);
+            EnvPool::new(&[EnvConfig::new(GameMode::Soccar, 1, 1); 8], c, MESHES, 51).unwrap()
+        };
+        let (mut pool, mut manual) = (make(), make());
+        let (mut buf, mut reference) = (pool.new_buffers(), manual.new_buffers());
+        pool.stagger_next_reset(horizon, stride, 73);
+        pool.reset(&mut buf.obs);
+        manual.reset(&mut reference.obs);
+        let offsets = pool.startup_stats().offsets.clone();
+        assert_eq!(pool.startup_stats().arena_steps, offsets.iter().map(|&n| n as u64).sum::<u64>());
+        assert_eq!(pool.startup_stats().agent_steps, 2 * pool.startup_stats().arena_steps);
+        assert!(offsets.iter().all(|&n| n < horizon && n % stride == 0));
+        for (i, &steps) in offsets.iter().enumerate() {
+            for _ in 0..steps { manual.step_envs(i..i + 1, &[0, 0], &mut reference); }
+        }
+        assert_eq!(buf.obs, reference.obs, "warm-up must really advance the simulator");
+        assert!(pool.drain_reward_stats().entries.iter().all(|(_, _, count)| *count == 0), "warm-up leaked into reward statistics");
+        let mut first_period = Vec::new();
+        for t in 1..=2 * timeout {
+            pool.step(&[0; 16], &mut buf);
+            for (i, &offset) in offsets.iter().enumerate() {
+                let due = (offset + t) % timeout == 0;
+                assert_eq!(buf.truncated[2 * i], due as u8, "env {i}, step {t}");
+                assert_eq!(buf.terminated[2 * i], 0);
+            }
+            for ep in &buf.episodes {
+                assert_eq!(ep.length, timeout);
+                assert_eq!(ep.mean_return, timeout as f32);
+                let age = offsets[ep.env] % timeout;
+                assert_eq!(ep.partial, age > 0 && t == timeout - age, "tag the initial partial episode without hiding its reset");
+            }
+            if t <= timeout { first_period.push(buf.truncated.iter().filter(|&&d| d != 0).count()); }
+        }
+        if horizon == 8 { assert_eq!(first_period, [0, 4, 0, 4, 0, 4, 0, 4]); }
+        // Staggering is consumed once, not re-applied on future explicit resets.
+        pool.reset(&mut buf.obs);
+        assert_eq!(pool.startup_stats().arena_steps, 0);
+        for t in 1..=timeout {
+            pool.step(&[0; 16], &mut buf);
+            assert!(buf.truncated.iter().all(|&d| d == (t == timeout) as u8));
+        }
+    }
+}
+
+#[test]
+fn staggered_startup_is_reproducible_across_worker_counts() {
+    let run = |threads| {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            let mut p = EnvPool::new(&[EnvConfig::new(GameMode::Soccar, 1, 1); 8], default_components(), MESHES, 19).unwrap();
+            p.stagger_next_reset(32, 4, 71);
+            let mut b = p.new_buffers();
+            p.reset(&mut b.obs);
+            (p.startup_stats().offsets.clone(), b.obs)
+        })
+    };
+    assert_eq!(run(1), run(3));
+}
+
 #[test]
 fn action_table_is_valid_and_unique() {
     let a = DiscreteActions::new();

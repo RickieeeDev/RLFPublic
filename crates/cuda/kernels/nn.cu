@@ -528,6 +528,20 @@ __device__ __forceinline__ void block_stats(float (&hi)[NS], float (&lo)[NS], fl
         }
 }
 
+// Nonnegative k3 KL estimate with no cancellation near zero (matches rlf_ppo::loss).
+__device__ __forceinline__ float kl_from_log_ratio(float x) {
+    if (isinf(x)) return INFINITY;
+    if (fabsf(x) <= 0.25f) {
+        float p = fmaf(x, 1.0f / 5040.0f, 1.0f / 720.0f);
+        p = fmaf(x, p, 1.0f / 120.0f);
+        p = fmaf(x, p, 1.0f / 24.0f);
+        p = fmaf(x, p, 1.0f / 6.0f);
+        p = fmaf(x, p, 0.5f);
+        return __fmul_rn(__fmul_rn(x, x), p);
+    }
+    return __fsub_rn(expm1f(x), x);
+}
+
 // Clipped-surrogate PPO loss with entropy bonus, one thread per row (same math as rlf_ppo::loss::policy_loss).
 // Writes dLoss/dlogits (rows x n) and per-block sums of: -min(surr1, surr2), entropy, (r - 1) - ln r, clipped.
 extern "C" __global__ void __launch_bounds__(256) ppo_policy_loss(int rows, int n, const float *logits, const uint32_t *actions, const float *old_logp,
@@ -542,16 +556,16 @@ extern "C" __global__ void __launch_bounds__(256) ppo_policy_loss(int rows, int 
         for (int j = 0; j < n; j++) m = fmaxf(m, z[j]);
         float sh_ = 0.0f, sl = 0.0f;
         for (int j = 0; j < n; j++) dw_add(sh_, sl, expf(__fsub_rn(z[j], m)));
-        float lse = __fadd_rn(m, logf(__fadd_rn(sh_, sl)));
+        float log_sum = logf(__fadd_rn(sh_, sl));
         // Entropy H = -sum p lp
         float hh = 0.0f, hl = 0.0f;
         for (int j = 0; j < n; j++) {
-            float lp = __fsub_rn(z[j], lse);
+            float lp = __fsub_rn(__fsub_rn(z[j], m), log_sum);
             dw_add(hh, hl, -__fmul_rn(expf(lp), lp));
         }
         float h = __fadd_rn(hh, hl);
         int a = (int)actions[i];
-        float lp_a = __fsub_rn(z[a], lse);
+        float lp_a = __fsub_rn(__fsub_rn(z[a], m), log_sum);
         float log_ratio = __fsub_rn(lp_a, old_logp[i]);
         float ratio = expf(log_ratio);
         float surr1 = __fmul_rn(ratio, adv[i]);
@@ -559,14 +573,14 @@ extern "C" __global__ void __launch_bounds__(256) ppo_policy_loss(int rows, int 
         float g_a = surr1 <= surr2 ? __fmul_rn(__fmul_rn(-adv[i], ratio), inv_m) : 0.0f;
         float ent_scale = __fmul_rn(ent_coef, inv_m);
         for (int j = 0; j < n; j++) {
-            float lp = __fsub_rn(z[j], lse);
+            float lp = __fsub_rn(__fsub_rn(z[j], m), log_sum);
             float p = expf(lp);
             float surrogate = j == a ? __fmul_rn(g_a, __fsub_rn(1.0f, p)) : __fmul_rn(-g_a, p);
             d[j] = fmaf(__fmul_rn(ent_scale, p), __fadd_rn(lp, h), surrogate);
         }
         hi[0] = -fminf(surr1, surr2);
         hi[1] = h;
-        hi[2] = __fsub_rn(__fsub_rn(ratio, 1.0f), log_ratio);
+        hi[2] = kl_from_log_ratio(log_ratio);
         hi[3] = fabsf(__fsub_rn(ratio, 1.0f)) > clip ? 1.0f : 0.0f;
     }
     block_stats<4>(hi, lo, sh, part);
@@ -614,7 +628,8 @@ __device__ __forceinline__ uint64_t xoshiro_next(uint64_t *s) {
 
 // One thread per row: log-softmax of the logits, then an action by inverse CDF with that row's
 // own RNG stream (state: 4 x u64 per row). Writes the action and its log-probability.
-// Same procedure as rlf_ppo::dist::{log_softmax, sample}.
+// Sample directly from shifted exponentials. Their sum is already available, so the inverse
+// CDF needs two exponential passes instead of three; only the selected action needs a log-prob.
 extern "C" __global__ void sample_actions(int rows, int n, const float *logits, uint64_t *rng, uint32_t *actions, float *logp) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows) return;
@@ -623,24 +638,21 @@ extern "C" __global__ void sample_actions(int rows, int n, const float *logits, 
     for (int j = 0; j < n; j++) m = fmaxf(m, z[j]);
     float sh = 0.0f, sl = 0.0f;
     for (int j = 0; j < n; j++) dw_add(sh, sl, expf(__fsub_rn(z[j], m)));
-    float lse = __fadd_rn(m, logf(__fadd_rn(sh, sl)));
-    // Total probability mass, as on the CPU (scaling u by it makes the inverse CDF exact)
-    float th = 0.0f, tl = 0.0f;
-    for (int j = 0; j < n; j++) dw_add(th, tl, expf(__fsub_rn(z[j], lse)));
+    float log_sum = logf(__fadd_rn(sh, sl));
     uint64_t *s = rng + (size_t)i * 4;
     float u01 = (float)(xoshiro_next(s) >> 40) * (1.0f / 16777216.0f);
-    float u = __fmul_rn(u01, __fadd_rn(th, tl));
+    float u = __fmul_rn(u01, __fadd_rn(sh, sl));
     float ch = 0.0f, cl = 0.0f;
     int pick = -1, last_nonzero = 0;
     for (int j = 0; j < n; j++) {
-        float p = expf(__fsub_rn(z[j], lse));
+        float p = expf(__fsub_rn(z[j], m));
         if (p > 0.0f) last_nonzero = j;
         dw_add(ch, cl, p);
         if (pick < 0 && u < __fadd_rn(ch, cl)) pick = j;
     }
     if (pick < 0) pick = last_nonzero;
     actions[i] = (uint32_t)pick;
-    logp[i] = __fsub_rn(z[pick], lse);
+    logp[i] = __fsub_rn(__fsub_rn(z[pick], m), log_sum);
 }
 
 // ---- device-side training control (no host round trips per minibatch) ----

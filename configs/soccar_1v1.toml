@@ -19,7 +19,7 @@ count = 4096              # many arenas: per-step overheads are shared by more a
 
 [episodes]
 timeout_seconds = 300.0   # truncate after this much game time
-no_touch_seconds = 10.0   # truncate when nobody touched the ball for this long
+no_touch_seconds = 15.0   # truncate when nobody touched the ball for this long
 kickoff_weight = 1.0      # how episodes start
 random_weight = 1.0
 
@@ -53,6 +53,10 @@ policy_lr = 1e-4
 value_lr = 1e-4
 max_grad_norm = 0.5
 target_kl = 0.03
+kl_check_minibatch = true # stop before another update once the policy has drifted too far
+adaptive_policy_lr = false # optional KL-based LR adaptation; enable for a controlled comparison
+policy_lr_min = 1e-5
+policy_lr_max = 3e-4
 policy_hidden = [1024, 1024, 1024, 1024]
 value_hidden = [1024, 1024, 1024, 1024]
 activation = "leaky_relu"

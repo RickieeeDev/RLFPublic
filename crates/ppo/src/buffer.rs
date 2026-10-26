@@ -2,6 +2,24 @@
 
 use rlf_common::CompSum;
 use rlf_env::EpisodeInfo;
+use rayon::prelude::*;
+
+/// Independent compensated chunks keep the dependent two-sum chains off a single CPU core.
+/// Indexed collection and an ordered final merge make the result independent of scheduling.
+fn compensated_sum(n: usize, f: impl Fn(usize) -> f32 + Sync) -> f32 {
+    const CHUNK: usize = 4096;
+    let sum_range = |start, end| {
+        let mut sum = CompSum::default();
+        for i in start..end { sum.add(f(i)); }
+        sum
+    };
+    if n < 4 * CHUNK { return sum_range(0, n).value(); }
+    let parts: Vec<_> = (0..n.div_ceil(CHUNK)).into_par_iter()
+        .map(|part| sum_range(part * CHUNK, ((part + 1) * CHUNK).min(n))).collect();
+    let mut sum = CompSum::default();
+    for part in parts { sum.add_comp(part); }
+    sum.value()
+}
 
 /// The host side of a rollout: T steps × N agents, step-major ([t][agent]). Observations,
 /// actions and log-probabilities stay on the GPU (see `trainer::RolloutGpu`); the host keeps what
@@ -71,17 +89,12 @@ impl Rollout {
     /// Shifts and scales the advantages to mean 0, std 1 (over the whole rollout)
     pub fn normalize_advantages(&mut self) {
         let n = self.advantages.len() as f32;
-        let mut s = CompSum::default();
-        for &a in &self.advantages {
-            s.add(a);
-        }
-        let mean = s.value() / n;
-        let mut v = CompSum::default();
-        for &a in &self.advantages {
-            let d = a - mean;
-            v.add(d * d);
-        }
-        let inv_std = 1.0 / ((v.value() / n).sqrt() + 1e-8);
+        let mean = compensated_sum(self.advantages.len(), |i| self.advantages[i]) / n;
+        let variance = compensated_sum(self.advantages.len(), |i| {
+            let d = self.advantages[i] - mean;
+            d * d
+        }) / n;
+        let inv_std = 1.0 / (variance.sqrt() + 1e-8);
         for a in &mut self.advantages {
             *a = (*a - mean) * inv_std;
         }
@@ -89,19 +102,13 @@ impl Rollout {
 
     /// 1 − Var(returns − values) / Var(returns): how much of the return variance the value net explains
     pub fn explained_variance(&self) -> f32 {
-        let var = |f: &dyn Fn(usize) -> f32| {
+        let var = |f: &(dyn Fn(usize) -> f32 + Sync)| {
             let n = self.len() as f32;
-            let mut s = CompSum::default();
-            for k in 0..self.len() {
-                s.add(f(k));
-            }
-            let mean = s.value() / n;
-            let mut v = CompSum::default();
-            for k in 0..self.len() {
+            let mean = compensated_sum(self.len(), f) / n;
+            compensated_sum(self.len(), |k| {
                 let d = f(k) - mean;
-                v.add(d * d);
-            }
-            v.value() / n
+                d * d
+            }) / n
         };
         let var_ret = var(&|k| self.returns[k]);
         if var_ret == 0.0 {
@@ -115,6 +122,44 @@ impl Rollout {
 mod tests {
     use super::*;
     use rlf_common::Rng;
+
+    #[test]
+    fn large_rollout_statistics_match_f64_and_repeat_exactly() {
+        let n = 100_003;
+        let mut rng = Rng::new(71);
+        let mut r = Rollout::new(1, n);
+        let original: Vec<f32> = (0..n).map(|_| rng.range_f32(-5.0, 5.0)).collect();
+        let mean = original.iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+        let variance = original.iter().map(|&x| (x as f64 - mean).powi(2)).sum::<f64>() / n as f64;
+        r.advantages.copy_from_slice(&original);
+        r.normalize_advantages();
+        let first = r.advantages.clone();
+        for (&got, &x) in first.iter().zip(&original) {
+            let want = (x as f64 - mean) / (variance.sqrt() + 1e-8);
+            assert!((got as f64 - want).abs() < 4.0 * f32::EPSILON as f64 * want.abs().max(1.0));
+        }
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            r.advantages.copy_from_slice(&original);
+            pool.install(|| r.normalize_advantages());
+            assert!(first.iter().zip(&r.advantages).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        for i in 0..n {
+            r.returns[i] = original[i];
+            r.values[i] = 0.8 * original[i] + rng.range_f32(-0.2, 0.2);
+        }
+        let var = |f: &dyn Fn(usize) -> f64| {
+            let mean = (0..n).map(f).sum::<f64>() / n as f64;
+            (0..n).map(|i| (f(i) - mean).powi(2)).sum::<f64>() / n as f64
+        };
+        let expected = 1.0 - var(&|i| r.returns[i] as f64 - r.values[i] as f64) / var(&|i| r.returns[i] as f64);
+        assert!((r.explained_variance() as f64 - expected).abs() < 4.0 * f32::EPSILON as f64);
+        r.advantages.fill(7.0);
+        r.normalize_advantages();
+        assert!(r.advantages.iter().all(|&v| v == 0.0));
+        r.returns.fill(7.0);
+        assert_eq!(r.explained_variance(), 0.0);
+    }
 
     #[test]
     fn gae_matches_direct_sum() {

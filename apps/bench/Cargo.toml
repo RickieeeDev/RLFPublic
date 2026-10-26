@@ -8,6 +8,7 @@ rlf-common.workspace = true
 rlf-nn.workspace = true
 rlf-env.workspace = true
 rlf-cuda.workspace = true
+rlf-ppo.workspace = true
 rocketsim.workspace = true
 rayon.workspace = true
 # Only for `bench cublas` (reference speed); loads cuBLAS at runtime, nothing else uses it

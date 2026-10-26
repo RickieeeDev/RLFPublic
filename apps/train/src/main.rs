@@ -12,7 +12,7 @@ use rlf_cuda::Gpu;
 use rlf_env::reward::*;
 use rlf_env::*;
 use rlf_nn::Activation;
-use rlf_ppo::{IterStats, PpoConfig, Trainer};
+use rlf_ppo::{AdaptiveLr, IterStats, PpoConfig, Trainer};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +28,9 @@ struct Config {
     checkpoint_dir: String,
     #[serde(default = "default_ckpt_every")]
     checkpoint_every: u64,
+    /// Additional iterations in this invocation, then save and exit. None runs until STOP/q.
+    #[serde(default)]
+    max_iterations: Option<u64>,
     #[serde(default = "yes")]
     resume: bool,
     #[serde(default = "default_tick_skip")]
@@ -88,11 +91,13 @@ struct Episodes {
     no_touch_seconds: f32,
     kickoff_weight: f32,
     random_weight: f32,
+    /// Seeded real warm-up in rollout-sized cohorts before the first collection.
+    stagger_startup: bool,
 }
 
 impl Default for Episodes {
     fn default() -> Self {
-        Self { timeout_seconds: 300.0, no_touch_seconds: 30.0, kickoff_weight: 1.0, random_weight: 1.0 }
+        Self { timeout_seconds: 300.0, no_touch_seconds: 30.0, kickoff_weight: 1.0, random_weight: 1.0, stagger_startup: false }
     }
 }
 
@@ -181,6 +186,10 @@ struct Ppo {
     value_lr: f32,
     max_grad_norm: f32,
     target_kl: Option<f32>,
+    kl_check_minibatch: bool,
+    adaptive_policy_lr: bool,
+    policy_lr_min: Option<f32>,
+    policy_lr_max: Option<f32>,
     policy_hidden: Vec<usize>,
     value_hidden: Vec<usize>,
     activation: String,
@@ -206,6 +215,10 @@ impl Default for Ppo {
             value_lr: d.value_lr,
             max_grad_norm: d.max_grad_norm,
             target_kl: d.target_kl,
+            kl_check_minibatch: d.kl_check_minibatch,
+            adaptive_policy_lr: false,
+            policy_lr_min: None,
+            policy_lr_max: None,
             policy_hidden: d.policy_hidden,
             value_hidden: d.value_hidden,
             activation: "relu".into(),
@@ -347,6 +360,12 @@ fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| fail("usage: train <config.toml>"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    if cfg.tick_skip == 0 || cfg.checkpoint_every == 0 || cfg.max_iterations == Some(0) {
+        fail("tick_skip, checkpoint_every and max_iterations must be positive");
+    }
+    if ![cfg.episodes.timeout_seconds, cfg.episodes.no_touch_seconds].iter().all(|s| s.is_finite() && *s > 0.0) {
+        fail("episode timeouts must be positive and finite");
+    }
     if cfg.threads > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(cfg.threads).build_global().unwrap();
     }
@@ -389,7 +408,12 @@ fn main() {
         s if s >= 0 => (s as u64, "fixed"),
         s => fail(format!("seed must be -1 (random) or 0 or more, got {s}")),
     };
-    let pool = EnvPool::new(&configs, components, &cfg.meshes, seed).unwrap_or_else(|e| fail(e));
+    let mut pool = EnvPool::new(&configs, components, &cfg.meshes, seed).unwrap_or_else(|e| fail(e));
+    if e.stagger_startup {
+        let stride = u32::try_from(cfg.ppo.steps_per_iter).ok().filter(|&n| n > 0).unwrap_or_else(|| fail("steps_per_iter must fit a positive u32 for staggering"));
+        let horizon = (e.no_touch_seconds.min(e.timeout_seconds) * steps_per_sec).ceil() as u32;
+        pool.stagger_next_reset(horizon, stride, seed ^ 0x5354_4147_4745_52);
+    }
 
     let p = &cfg.ppo;
     let ppo = PpoConfig {
@@ -404,6 +428,11 @@ fn main() {
         value_lr: p.value_lr,
         max_grad_norm: p.max_grad_norm,
         target_kl: p.target_kl,
+        kl_check_minibatch: p.kl_check_minibatch,
+        adaptive_policy_lr: p.adaptive_policy_lr.then_some(AdaptiveLr {
+            min: p.policy_lr_min.unwrap_or(p.policy_lr * 0.1),
+            max: p.policy_lr_max.unwrap_or(p.policy_lr * 3.0),
+        }),
         policy_hidden: p.policy_hidden.clone(),
         value_hidden: p.value_hidden.clone(),
         activation: parse_activation(&p.activation),
@@ -420,6 +449,10 @@ fn main() {
     let mut trainer = Trainer::new(pool, ppo, &gpu);
     let ckpt = PathBuf::from(&cfg.checkpoint_dir);
     let mut startup = Vec::new();
+    if e.stagger_startup {
+        let st = trainer.collector.env.startup_stats();
+        startup.push(format!("staggered startup: {} arena decisions / {} agent decisions (excluded from training counters); partial episodes excluded from return/length means, all ends counted", st.arena_steps, st.agent_steps));
+    }
     let resumed = cfg.resume && rlf_ppo::checkpoint::has_checkpoint(&ckpt);
     if resumed {
         let notes = trainer.load(&ckpt).unwrap_or_else(|e| fail(format!("resuming from {}: {e}", ckpt.display())));
@@ -515,15 +548,17 @@ fn main() {
     let started = std::time::Instant::now();
     let mut window: Vec<IterStats> = Vec::new();
     let mut rows = 0u64;
+    let mut iterations_run = 0u64;
     loop {
         let s = trainer.iterate();
+        iterations_run += 1;
         if let Some(note) = wb.as_mut().and_then(|w| w.log(&s)) {
             match &ui {
                 Some(ui) => ui.log(note),
                 None => println!("  note: {note}"),
             }
         }
-        let stopping = stop.exists() || controls.stop.load(std::sync::atomic::Ordering::Relaxed);
+        let stopping = stop.exists() || controls.stop.load(std::sync::atomic::Ordering::Relaxed) || cfg.max_iterations.is_some_and(|n| iterations_run >= n);
         let save_now = controls.save_now.swap(false, std::sync::atomic::Ordering::Relaxed);
         let mut saved = false;
         if s.iteration % cfg.checkpoint_every == 0 || stopping || save_now {
@@ -566,6 +601,9 @@ fn main() {
             if let Some(w) = wb {
                 println!("wandb: uploading the last metrics...");
                 w.finish();
+            }
+            if !saved {
+                fail("could not save the final checkpoint");
             }
             println!("saved to {} at iteration {} ({} steps), exiting", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32));
             break;

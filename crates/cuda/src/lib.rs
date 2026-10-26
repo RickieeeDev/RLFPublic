@@ -1,5 +1,6 @@
 //! CUDA backend: our own kernels (kernels/nn.cu) and driver API bindings. All math is f32 with the
-//! same double-word accumulation as the CPU backend, which it is tested against.
+//! compensated accumulation as the CPU backend, which it is tested against (the GEMM uses blocked
+//! sums with a bounded error, see kernels/nn.cu).
 
 pub mod driver;
 pub mod mlp;

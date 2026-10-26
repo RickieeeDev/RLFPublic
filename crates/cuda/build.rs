@@ -1,7 +1,10 @@
 //! Compiles kernels/*.cu into one fatbin (native SASS + PTX for newer GPUs) embedded by lib.rs.
 //!
 //! Env overrides: CUDA_PATH (toolkit), RLF_CUDA_ARCH (compute capability, default 120 = RTX 50xx),
-//! RLF_CCBIN (folder with the host compiler, cl.exe on Windows).
+//! RLF_CCBIN (folder with the host compiler, cl.exe on Windows), RLF_CUDA_PTXAS_VERBOSE=1
+//! (register/shared-memory/spill diagnostics; visible with cargo build -vv).
+//!
+//! Owns native linkage: the toolkit's static cuda.lib driver loader on Windows, libcuda.so on Linux.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -66,6 +69,9 @@ fn main() {
         .arg(&src)
         .arg("-o")
         .arg(&out);
+    if env::var("RLF_CUDA_PTXAS_VERBOSE").as_deref() == Ok("1") {
+        cmd.args(["-Xptxas", "-v"]);
+    }
     if let Some(ccbin) = find_ccbin() {
         cmd.arg("-ccbin").arg(ccbin);
     }
@@ -74,9 +80,12 @@ fn main() {
 
     let lib = if cfg!(windows) { cuda.join("lib").join("x64") } else { cuda.join("lib64") };
     println!("cargo:rustc-link-search=native={}", lib.display());
-    println!("cargo:rustc-link-lib=dylib=cuda");
+    // Recent Windows toolkits ship cuda.lib as a static driver loader, not a DLL import library.
+    let kind = if cfg!(windows) { "static" } else { "dylib" };
+    println!("cargo:rustc-link-lib={kind}=cuda");
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=RLF_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=RLF_CCBIN");
+    println!("cargo:rerun-if-env-changed=RLF_CUDA_PTXAS_VERBOSE");
 }

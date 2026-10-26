@@ -7,6 +7,31 @@ use rlf_ppo::dist::log_softmax;
 use rlf_ppo::loss::{policy_loss, value_loss};
 
 #[test]
+fn tiny_kl_and_large_logit_offsets_stay_accurate() {
+    let g = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+    };
+    let (rows, n) = (16, 2);
+    let actions: Vec<u32> = (0..rows).map(|i| (i % n) as u32).collect();
+    let old: Vec<f32> = (0..rows).map(|i| -2f32.ln() + if i % 2 == 0 { 1.0 / 65536.0 } else { -1.0 / 32768.0 }).collect();
+    let adv = vec![1.0; rows];
+    let mut s = Scratch::new(&g);
+    for offset in [0.0f32, 1e8, -1e8] {
+        let z = vec![offset; rows * n];
+        let mut cpu_grad = vec![0.0; rows * n];
+        let cpu = policy_loss(&z, n, &actions, &old, &adv, 0.2, 0.01, &mut cpu_grad);
+        let (dz, da, dold, dadv) = (DeviceBuffer::from_slice(&g, &z), DeviceBuffer::from_slice(&g, &actions), DeviceBuffer::from_slice(&g, &old), DeviceBuffer::from_slice(&g, &adv));
+        let dg = DeviceBuffer::<f32>::zeros(&g, rows * n);
+        let got = ops::ppo_policy_loss(&g, &mut s, rows, n, dz.ptr(), da.ptr(), dold.ptr(), dadv.ptr(), 0.2, 0.01, dg.ptr());
+        assert!(cpu.approx_kl > 0.0 && got.approx_kl > 0.0);
+        assert!((got.approx_kl - cpu.approx_kl).abs() <= 2e-6 * cpu.approx_kl, "offset {offset}: GPU KL {}, CPU {}", got.approx_kl, cpu.approx_kl);
+        assert!((got.entropy - 2f32.ln()).abs() < 2e-7);
+        assert!(dg.to_vec().iter().zip(&cpu_grad).all(|(x, y)| (x - y).abs() < 1e-7));
+    }
+}
+
+#[test]
 fn gpu_losses_match_cpu() {
     let g = match Gpu::new(0) {
         Ok(g) => g,

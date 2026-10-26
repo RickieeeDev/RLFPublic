@@ -3,7 +3,7 @@
 use rlf_cuda::Gpu;
 use rlf_nn::Activation;
 use rlf_ppo::cartpole::CartPole;
-use rlf_ppo::{PpoConfig, Trainer};
+use rlf_ppo::{AdaptiveLr, PpoConfig, Trainer};
 
 fn config(seed: u64) -> PpoConfig {
     PpoConfig {
@@ -106,4 +106,34 @@ fn cuda_graphs_do_not_change_results() {
     let same = |a: &rlf_nn::Mlp, b: &rlf_nn::Mlp| a.params().iter().zip(b.params()).all(|(x, y)| x.to_bits() == y.to_bits());
     assert!(same(&pa, &pb), "policy differs with CUDA graphs");
     assert!(same(&va, &vb), "value net differs with CUDA graphs");
+}
+
+#[test]
+fn adaptive_learning_rate_resumes_and_legacy_checkpoints_load() {
+    let gpu = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+    };
+    let cfg = PpoConfig { adaptive_policy_lr: Some(AdaptiveLr { min: 1e-4, max: 3e-3 }), kl_check_minibatch: true, ..config(5) };
+    let mut a = Trainer::new(CartPole::new(16, 5), cfg.clone(), &gpu);
+    a.learner.policy.adam.lr = 1.75e-3;
+    let dir = std::env::temp_dir().join(format!("rlf_lr_checkpoint_test_{}", std::process::id()));
+    a.save(&dir).unwrap();
+    let mut b = Trainer::new(CartPole::new(16, 5), cfg, &gpu);
+    b.load(&dir).unwrap();
+    assert_eq!(b.learner.policy.adam.lr.to_bits(), a.learner.policy.adam.lr.to_bits());
+    let mut fixed = Trainer::new(CartPole::new(16, 5), config(5), &gpu);
+    fixed.load(&dir).unwrap();
+    assert_eq!(fixed.learner.policy.adam.lr, config(5).policy_lr);
+
+    // A pre-schedule checkpoint ends immediately after the normalization statistics.
+    let state = rlf_ppo::checkpoint::snapshot_dir(&dir).unwrap().join("state.bin");
+    let mut bytes = std::fs::read(&state).unwrap();
+    assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"LR01");
+    bytes.truncate(bytes.len() - 8);
+    std::fs::write(&state, bytes).unwrap();
+    b.learner.policy.adam.lr = config(5).policy_lr;
+    b.load(&dir).unwrap();
+    assert_eq!(b.learner.policy.adam.lr, config(5).policy_lr);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

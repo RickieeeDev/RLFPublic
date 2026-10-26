@@ -10,6 +10,24 @@ fn gpu() -> Option<std::sync::Arc<Gpu>> {
 }
 
 #[test]
+fn common_logit_shifts_preserve_samples_and_log_probabilities() {
+    let Some(g) = gpu() else { return };
+    let (rows, n) = (1024, 8);
+    let mut rng = Rng::new(17);
+    let states: Vec<u32> = (0..rows).flat_map(|i| rng.fork(i as u64).state().into_iter().flat_map(|s| [s as u32, (s >> 32) as u32])).collect();
+    let run = |offset| {
+        let logits: Vec<f32> = (0..rows * n).map(|i| ((i % n) % 3) as f32 * 8.0 + offset).collect();
+        let (dz, dr) = (DeviceBuffer::from_slice(&g, &logits), DeviceBuffer::from_slice(&g, &states));
+        let (da, dl) = (DeviceBuffer::<u32>::zeros(&g, rows), DeviceBuffer::<f32>::zeros(&g, rows));
+        ops::sample_actions(&g, rows, n, dz.ptr(), dr.ptr(), da.ptr(), dl.ptr());
+        (da.to_vec(), dl.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), dr.to_vec())
+    };
+    let want = run(0.0);
+    assert_eq!(run(1e8), want);
+    assert_eq!(run(-1e8), want);
+}
+
+#[test]
 fn normalize_matches_cpu_bit_for_bit() {
     let Some(g) = gpu() else { return };
     let mut rng = Rng::new(1);
@@ -19,6 +37,9 @@ fn normalize_matches_cpu_bit_for_bit() {
     norm.update(&data, rows);
     let mut cpu = vec![0.0f32; rows * dim];
     norm.apply(&data, &mut cpu);
+    let mut in_place = data.clone();
+    norm.apply_in_place(&mut in_place);
+    assert!(in_place.iter().zip(&cpu).all(|(a, b)| a.to_bits() == b.to_bits()));
 
     let mean: Vec<f32> = (0..dim).map(|i| norm.stats.mean(i)).collect();
     let inv: Vec<f32> = (0..dim).map(|i| 1.0 / norm.stats.std(i, norm.eps)).collect();

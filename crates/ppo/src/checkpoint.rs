@@ -59,6 +59,8 @@ pub struct TrainerState {
     pub total_steps: u64,
     pub obs_stats: Option<RunningStats>,
     pub reward_stats: Option<RunningStats>,
+    /// Saved policy LR for adaptive schedules; absent in older checkpoints
+    pub policy_lr: Option<f32>,
 }
 
 /// Reads state.bin of the checkpoint in `dir` (see `snapshot_dir`)
@@ -84,11 +86,20 @@ fn read_state_file(snap: &Path) -> Result<TrainerState> {
     };
     let obs_stats = read_stats(&mut pos)?;
     let reward_stats = read_stats(&mut pos)?;
+    let policy_lr = if pos == s.len() {
+        None
+    } else {
+        if s.len() - pos != 8 || &s[pos..pos + 4] != b"LR01" { return Err(bad("unknown trainer state extension")); }
+        let lr = f32::from_le_bytes(s[pos + 4..pos + 8].try_into().unwrap());
+        if !lr.is_finite() || lr < 0.0 { return Err(bad("invalid saved policy learning rate")); }
+        Some(lr)
+    };
     Ok(TrainerState {
         iteration: u64::from_le_bytes(s[8..16].try_into().unwrap()),
         total_steps: u64::from_le_bytes(s[16..24].try_into().unwrap()),
         obs_stats,
         reward_stats,
+        policy_lr,
     })
 }
 
@@ -223,6 +234,9 @@ mod trainer_io {
                     None => s.push(0),
                 }
             }
+            // Optional extension: the policy LR (for adaptive schedules); old checkpoints have none
+            s.extend_from_slice(b"LR01");
+            s.extend_from_slice(&self.learner.policy.adam.lr.to_le_bytes());
             std::fs::write(snap.join("state.bin"), &s)?;
             std::fs::write(snap.join("rng.bin"), rng_bytes(&self.rng_state()))?;
 
@@ -278,6 +292,9 @@ mod trainer_io {
             }
             self.iteration = st.iteration;
             self.total_steps = st.total_steps;
+            if let (Some(lr), Some(bounds)) = (st.policy_lr, self.cfg.adaptive_policy_lr) {
+                self.learner.policy.adam.lr = lr.clamp(bounds.min, bounds.max);
+            }
             if let Some(o) = st.obs_stats {
                 self.collector.obs_norm = Some(ObsNormalizer::from_stats(o));
             }

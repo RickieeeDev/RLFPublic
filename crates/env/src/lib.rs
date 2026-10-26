@@ -14,7 +14,7 @@ pub mod terminal;
 pub use action::{ActionParser, DiscreteActions};
 pub use mode::{MODES, ModeInfo, dropshot_tile_pos, init_meshes, mirror, mode_index, parse_mode};
 pub use obs::{DefaultObs, ObsBuilder};
-pub use pool::{EnvComponents, EnvConfig, EnvPool, EpisodeInfo, StepBuffers};
+pub use pool::{EnvComponents, EnvConfig, EnvPool, EpisodeInfo, StartupStats, StepBuffers};
 pub use reward::{CombinedReward, RewardFn, RewardStats, TeamShaping};
 pub use setter::{KickoffSetter, RandomSetter, StateSetter, WeightedSetter};
 pub use state::{BallData, CarData, GameState};
