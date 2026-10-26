@@ -326,3 +326,26 @@ fn checkpoint_roundtrip_is_bit_exact() {
     corrupt[20] ^= 1;
     assert!(io::from_bytes(&corrupt).is_err());
 }
+
+/// A stacked network computes exactly the two networks in sequence, and splits back into them
+#[test]
+fn stack_runs_both_networks_and_splits_back() {
+    let mut rng = Rng::new(31);
+    let act = Activation::LeakyRelu(0.01);
+    let mut trunk = Mlp::new(&[5, 8, 6], act, act);
+    let mut head = Mlp::new(&[6, 7, 3], act, Activation::Identity);
+    init::init_orthogonal(&mut trunk, 2f32.sqrt(), 2f32.sqrt(), &mut rng);
+    init::init_orthogonal(&mut head, 2f32.sqrt(), 1.0, &mut rng);
+    let x = rand_vec(&mut rng, 4 * 5, 1.0);
+    let (mut w1, mut w2, mut w3) = (Workspace::default(), Workspace::default(), Workspace::default());
+    let feats = trunk.forward(&x, 4, &mut w1).to_vec();
+    let want = head.forward(&feats, 4, &mut w2).to_vec();
+    let both = Mlp::stack(&trunk, &head);
+    assert_eq!(both.dims(), &[5, 8, 6, 7, 3]);
+    let got = both.forward(&x, 4, &mut w3);
+    assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+    let (t2, h2) = both.split(2);
+    assert_eq!((t2.dims(), t2.params()), (trunk.dims(), trunk.params()));
+    assert_eq!((h2.dims(), h2.params()), (head.dims(), head.params()));
+    assert_eq!((t2.output_act, h2.output_act), (act, Activation::Identity));
+}

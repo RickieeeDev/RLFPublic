@@ -238,8 +238,11 @@ When every reward is zero-sum (`opp_scale = 1`), the mean episode return is 0 by
 | `ent_coef` | `0.01` | Entropy bonus |
 | `policy_lr`, `value_lr` | `5e-4` | Adam learning rates (β = 0.9 / 0.999, ε = 1e-8) |
 | `max_grad_norm` | `0.5` | Global gradient-norm clip, applied per network |
-| `target_kl` | `0.03` | Stop the remaining epochs when an epoch's mean approx-KL exceeds 1.5 × this. Omit the key to disable. |
-| `policy_hidden`, `value_hidden` | `[512, 512]` | Hidden layer widths |
+| `target_kl` | `0.03` | Stop the policy's updates when its approx-KL from the policy at the start of the update exceeds 1.5 × this (the value network keeps its full update budget). Omit the key to disable. |
+| `policy_hidden`, `value_hidden` | `[512, 512]` | Hidden layer widths (with `shared_hidden`: the layers after the shared ones) |
+| `shared_hidden` | `[]` | Hidden layers shared by the policy and value networks, before their own. Empty = two separate networks. |
+| `shared_lr` | `policy_lr` | Adam learning rate of the shared layers |
+| `value_coef` | `0.5` | Weight of the value loss in the shared layers' gradient (policy gradient + this × value gradient) |
 | `activation` | `"relu"` | `relu`, `leaky_relu` (slope 0.01) or `tanh` |
 | `normalize_obs` | `true` | Running mean/std normalization of observations, clipped to ±10 |
 | `scale_rewards` | `true` | Divide rewards by the running RMS of discounted returns |
@@ -260,6 +263,7 @@ Everything is written to `checkpoint_dir`:
 | `snapshots/<iteration>-<id>/` | One complete checkpoint per save (the newest 2 are kept): |
 | &nbsp;&nbsp;`policy.mlp`, `value.mlp` | Network shapes, activations and parameters (`rlf_nn::io` format) |
 | &nbsp;&nbsp;`policy.adam`, `value.adam` | Adam first/second moments and step count |
+| &nbsp;&nbsp;`shared.mlp`, `shared.adam` | Only with `shared_hidden`: the shared layers and their Adam state (`policy.mlp` / `value.mlp` are still the whole networks, so playing needs only `policy.mlp`) |
 | &nbsp;&nbsp;`state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
 | &nbsp;&nbsp;`rng.bin` | Random-stream states (sampling, shuffling), so a resumed run continues them |
 | `latest` | Name of the newest complete snapshot |
@@ -267,7 +271,7 @@ Everything is written to `checkpoint_dir`:
 
 A save writes a whole new snapshot folder first and only then switches `latest` to it (written to a temporary name and renamed), so a crash mid-save leaves the previous snapshot in use. Older checkpoints with the files directly in `checkpoint_dir` still load.
 
-Resuming requires the network shapes in the config to match the checkpoint. Learning rates and other hyperparameters can be changed between runs.
+Resuming requires the network shapes in the config to match the checkpoint, including which layers are shared. Learning rates and other hyperparameters can be changed between runs.
 
 **Stopping cleanly** (each option finishes the current iteration, saves and exits):
 - Press `q`, `Esc` or `Ctrl+C` in the dashboard (`s` saves without stopping), or
@@ -307,7 +311,7 @@ With `[wandb] enabled = true`, the train app starts a small Python bridge (`wand
 | `python` | `"python"` | Python executable that has the `wandb` package |
 | `log_every` | `1` | One point per N iterations: episodes and goals are added up, everything else averaged |
 
-Logged per point, with total steps as the x-axis: `speed/` (sps, collection and training speed), `time/` (iteration, collection, physics, inference, training), `game/` (episodes, goals per team, mean and blue return, episode length in seconds), `learn/` (policy and value loss, entropy, approx KL, clip fraction, explained variance, gradient norms, epochs run) and `reward/<name>` per reward component. The run config holds the whole config file plus resolved values (seed, agents, network sizes, GPU).
+Logged per point, with total steps as the x-axis: `speed/` (sps, collection and training speed), `time/` (iteration, collection, physics, inference, training), `game/` (episodes, goals per team, mean and blue return, episode length in seconds), `learn/` (policy and value loss, entropy, approx KL (from the collecting policy, and from the start of the update), clip fraction, explained variance, gradient norms, epochs run, policy and value updates) and `reward/<name>` per reward component. The run config holds the whole config file plus resolved values (seed, agents, network sizes, GPU).
 
 ---
 
@@ -404,7 +408,7 @@ Standard clipped-surrogate PPO (Schulman et al. 2017) with separate policy and v
 - **Truncation**: when an episode is cut by a timeout, `γ·V(final_obs)` is added to the last reward and the step is marked done. This treats the cut as "the future would have been worth V" rather than "the future is worth 0".
 - **Reward scaling**: rewards are divided by the running RMS of each agent's discounted return. RMS rather than std, so a constant reward doesn't divide by ~0.
 - **Observation normalization**: running per-feature mean and std (merged exactly across parallel chunks), applied as `clip((x − μ)/σ, ±10)`.
-- **Early stopping**: after each epoch, if the mean approx-KL is above 1.5 × `target_kl`, the remaining epochs are skipped.
+- **Early stopping**: after each epoch (or before each minibatch update with `kl_check_minibatch`), if the approx-KL between the policy at the start of this update and the current one is above 1.5 × `target_kl`, the policy stops updating for this iteration. The reference is the start of the update (one extra policy forward over every 8th rollout row), not the collecting policy: with `overlap`, that one is an update behind, and its lag would stop updates that have not moved the policy yet. A stopped policy keeps its parameters and Adam state as they are. The value network keeps training for the remaining minibatches and epochs; with shared layers only its own layers do, since the shared ones would change the policy. Non-finite loss statistics stop all updates.
 - **Gradient safety**: each network's gradient is clipped to `max_grad_norm`, and an update with a non-finite gradient norm is skipped entirely. Both happen on the GPU.
 
 ### The training loop and its parallelism

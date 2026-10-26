@@ -56,6 +56,12 @@ impl Net {
         self.mlp.forward(input, batch)
     }
 
+    /// `forward_dev` with the input at a device address (batch × in_dim values there)
+    pub fn forward_ptr(&mut self, input: rlf_cuda::DevPtr, batch: usize) -> &DeviceBuffer<f32> {
+        self.batch = batch;
+        self.mlp.forward_from(input, batch)
+    }
+
     /// Backpropagates `d_out` (dLoss/dOutput of the last `forward`), clips the gradient norm to
     /// `max_grad_norm` and applies one Adam step. Returns the gradient norm before clipping.
     pub fn train_step(&mut self, d_out: &[f32], max_grad_norm: f32) -> f32 {
@@ -82,9 +88,15 @@ impl Net {
     /// Backward, clip and Adam step without waiting for the GPU: the gradient norm, clip factor
     /// and finite gate are written to `ctl` (ops::NORM_CTL floats) and used there by the update
     pub fn train_step_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr) {
+        self.train_step_input_to(d_out, max_grad_norm, ctl, None);
+    }
+
+    /// `train_step_to` that also writes dLoss/dInput (batch × in_dim, before this step changes the
+    /// parameters) to `d_input` if given: the gradient for a network feeding this one
+    pub fn train_step_input_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr, d_input: Option<rlf_cuda::DevPtr>) {
         assert!(d_out.len() >= self.batch * self.out_dim());
         let gpu = self.mlp.gpu().clone();
-        self.mlp.backward(d_out, &mut self.grads, false);
+        self.mlp.backward_ex(d_out, &mut self.grads, false, d_input);
         let n = self.grads.len();
         ops::norm_ctl(&gpu, &mut self.scratch, n, self.grads.ptr(), max_grad_norm, ctl);
         self.adam.step_ctl(&gpu, &mut self.mlp.params, &self.grads, ctl);
@@ -153,5 +165,12 @@ impl Infer {
         assert_eq!(self.mlp.dims(), src.dims());
         let n = src.num_params();
         self.mlp.params.copy_from(&src.params, n);
+    }
+
+    /// Takes the parameters of `src` as this network's parameters from `offset` on: the layers of
+    /// one part of a stacked network (see `Mlp::stack`)
+    pub fn copy_params_at(&mut self, src: &GpuMlp, offset: usize) {
+        assert!(offset + src.num_params() <= self.mlp.num_params());
+        src.params.copy_into(&mut self.mlp.params, offset, src.num_params());
     }
 }

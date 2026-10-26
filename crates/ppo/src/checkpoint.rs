@@ -2,7 +2,9 @@
 //! and random-stream states.
 //!
 //! Layout: `<dir>/latest` names the current snapshot folder `<dir>/snapshots/<name>/`, which holds
-//! policy.mlp / value.mlp (rlf_nn::io format), policy.adam / value.adam, state.bin and rng.bin. A
+//! policy.mlp / value.mlp (rlf_nn::io format), policy.adam / value.adam, state.bin and rng.bin
+//! (with shared layers also shared.mlp / shared.adam; policy.mlp and value.mlp are then still the
+//! whole networks, shared layers included, so acting needs only policy.mlp). A
 //! save writes a complete new snapshot first and only then switches `latest` (temp file + rename),
 //! so a crash during a save leaves the previous snapshot in use. The newest `SNAPSHOTS_KEPT`
 //! snapshots are kept. Checkpoints from before snapshots (the files directly in `<dir>`) still load.
@@ -215,9 +217,14 @@ mod trainer_io {
             let snap = snapshots.join(&name);
             std::fs::create_dir_all(&snap)?;
 
-            io::save(&self.learner.policy.to_cpu(), snap.join("policy.mlp"))?;
-            io::save(&self.learner.value.to_cpu(), snap.join("value.mlp"))?;
-            for (file, net) in [("policy.adam", &self.learner.policy), ("value.adam", &self.learner.value)] {
+            io::save(&self.learner.policy_cpu(), snap.join("policy.mlp"))?;
+            io::save(&self.learner.value_cpu(), snap.join("value.mlp"))?;
+            let mut nets = vec![("policy.adam", &self.learner.policy), ("value.adam", &self.learner.value)];
+            if let Some(s) = &self.learner.shared {
+                io::save(&s.to_cpu(), snap.join("shared.mlp"))?;
+                nets.push(("shared.adam", s));
+            }
+            for (file, net) in nets {
                 let (m, v, t) = net.adam.state();
                 std::fs::write(snap.join(file), adam_bytes(&m, &v, t))?;
             }
@@ -265,9 +272,24 @@ mod trainer_io {
             let mut notes = Vec::new();
             let policy = io::load(snap.join("policy.mlp"))?;
             let value = io::load(snap.join("value.mlp"))?;
-            if policy.num_params() != self.learner.policy.mlp.num_params() || value.num_params() != self.learner.value.mlp.num_params() {
+            if policy.dims() != self.learner.policy_dims() || value.dims() != self.learner.value_dims() {
                 return Err(bad("checkpoint network shapes differ from the current config"));
             }
+            // With shared layers, the trainable parts are the shared layers and what follows them
+            let shared_file = snap.join("shared.mlp");
+            let (shared, policy, value) = match (&self.learner.shared, shared_file.exists()) {
+                (None, false) => (None, policy, value),
+                (Some(s), true) => {
+                    let shared = io::load(shared_file)?;
+                    if shared.dims() != s.mlp.dims() {
+                        return Err(bad("the checkpoint's shared layers differ from shared_hidden in the config"));
+                    }
+                    let layers = shared.num_layers();
+                    (Some(shared), policy.split(layers).1, value.split(layers).1)
+                }
+                (Some(_), false) => return Err(bad("the checkpoint has separate policy and value networks: set shared_hidden = [] in the config, or use a new checkpoint_dir")),
+                (None, true) => return Err(bad("the checkpoint has shared layers: set shared_hidden to them in the config, or use a new checkpoint_dir")),
+            };
             let st = read_state_file(&snap)?;
             // Observation normalization must match: the networks were trained on its outputs
             match (&st.obs_stats, self.collector.obs_norm.is_some()) {
@@ -283,7 +305,12 @@ mod trainer_io {
 
             self.learner.policy.load_params(&policy);
             self.learner.value.load_params(&value);
-            for (file, net) in [("policy.adam", &mut self.learner.policy), ("value.adam", &mut self.learner.value)] {
+            let mut nets = vec![("policy.adam", &mut self.learner.policy), ("value.adam", &mut self.learner.value)];
+            if let (Some(net), Some(s)) = (&mut self.learner.shared, &shared) {
+                net.load_params(s);
+                nets.push(("shared.adam", net));
+            }
+            for (file, net) in nets {
                 let (m, v, t) = parse_adam(&std::fs::read(snap.join(file))?)?;
                 if m.len() != net.mlp.num_params() {
                     return Err(bad("optimizer state size differs"));
@@ -317,7 +344,7 @@ mod trainer_io {
             } else {
                 notes.push("checkpoint from before random-state saving: random streams start fresh".into());
             }
-            self.collector.sync_from(&self.learner.policy, &self.learner.value);
+            self.collector.sync_from(&self.learner);
             Ok(notes)
         }
     }

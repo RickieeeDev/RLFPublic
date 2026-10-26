@@ -424,6 +424,11 @@ extern "C" __global__ void scale(int n, float s, float *x) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __fmul_rn(x[i], s);
 }
 
+// y += a * x, one rounding per element (fused multiply-add)
+extern "C" __global__ void axpy(int n, float a, const float *x, float *y) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = fmaf(a, x[i], y[i]);
+}
+
 // ---- reductions ----
 
 // Column sums of X (rows x cols): grid (ceil(cols / 256), chunks), chunk z covers rows_per_chunk rows.
@@ -583,6 +588,34 @@ extern "C" __global__ void __launch_bounds__(256) ppo_policy_loss(int rows, int 
         hi[3] = fabsf(__fsub_rn(ratio, 1.0f)) > clip ? 1.0f : 0.0f;
     }
     block_stats<4>(hi, lo, sh, part);
+}
+
+// log-softmax of row z (n logits) at action a, with the same operations as ppo_policy_loss
+__device__ __forceinline__ float action_log_prob(const float *z, int n, int a) {
+    float m = -INFINITY;
+    for (int j = 0; j < n; j++) m = fmaxf(m, z[j]);
+    float sh = 0.0f, sl = 0.0f;
+    for (int j = 0; j < n; j++) dw_add(sh, sl, expf(__fsub_rn(z[j], m)));
+    return __fsub_rn(__fsub_rn(z[a], m), logf(__fadd_rn(sh, sl)));
+}
+
+// One thread per row: the log-probability of the row's action under these logits
+extern "C" __global__ void action_logp(int rows, int n, const float *logits, const uint32_t *actions, float *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) out[i] = action_log_prob(logits + (size_t)i * n, n, (int)actions[i]);
+}
+
+// Approximate KL(reference || these logits) over the rows' actions: per-block sums of
+// (r - 1) - ln r, r = p / p_ref (same estimator as the loss). Only rows whose rollout index
+// idx[i] is a multiple of `stride` count; their reference log-probability is ref_logp[idx / stride].
+extern "C" __global__ void __launch_bounds__(256) ppo_kl(int rows, int n, const float *logits, const uint32_t *actions, const uint32_t *idx, int stride,
+                                                        const float *ref_logp, float *part) {
+    __shared__ float sh[2 * 256];
+    float hi[1] = {0}, lo[1] = {0};
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows && idx[i] % (uint32_t)stride == 0)
+        hi[0] = kl_from_log_ratio(__fsub_rn(action_log_prob(logits + (size_t)i * n, n, (int)actions[i]), ref_logp[idx[i] / (uint32_t)stride]));
+    block_stats<1>(hi, lo, sh, part);
 }
 
 // 0.5 * mean((v - target)^2): writes d_v = (v - target) / M and per-block sums of (v - target)^2

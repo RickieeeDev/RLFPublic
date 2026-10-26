@@ -129,6 +129,32 @@ impl Mlp {
         &mut self.params
     }
 
+    /// One network running `first`, then `second` on its output: the layers of both in order, with
+    /// the same parameters. `first`'s output activation must be the shared hidden activation.
+    pub fn stack(first: &Mlp, second: &Mlp) -> Mlp {
+        assert_eq!(first.out_dim(), second.in_dim(), "stacked networks must connect");
+        assert_eq!(first.output_act, first.hidden_act, "the first network's output must use the hidden activation");
+        assert!(second.num_layers() == 1 || second.hidden_act == first.hidden_act, "stacked networks must share the hidden activation");
+        let mut dims = first.dims.clone();
+        dims.extend_from_slice(&second.dims[1..]);
+        let mut out = Mlp::new(&dims, first.hidden_act, second.output_act);
+        out.params[..first.params.len()].copy_from_slice(&first.params);
+        out.params[first.params.len()..].copy_from_slice(&second.params);
+        out
+    }
+
+    /// The inverse of `stack`: the first `layers` layers (their output with the hidden activation),
+    /// and the rest
+    pub fn split(&self, layers: usize) -> (Mlp, Mlp) {
+        assert!(layers > 0 && layers < self.num_layers(), "split must leave layers on both sides");
+        let mut first = Mlp::new(&self.dims[..=layers], self.hidden_act, self.hidden_act);
+        let mut second = Mlp::new(&self.dims[layers..], self.hidden_act, self.output_act);
+        let cut = first.params.len();
+        first.params.copy_from_slice(&self.params[..cut]);
+        second.params.copy_from_slice(&self.params[cut..]);
+        (first, second)
+    }
+
     /// Range of layer l's W, then of its b, within the flat parameter buffer
     pub fn layer_ranges(&self, l: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
         let (i, o) = (self.dims[l], self.dims[l + 1]);

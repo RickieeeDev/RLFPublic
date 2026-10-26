@@ -282,6 +282,11 @@ pub fn norm(gpu: &Gpu, s: &mut Scratch, n: usize, x: DevPtr) -> f32 {
     total.value().sqrt()
 }
 
+/// y += a · x (n elements, one fused multiply-add each)
+pub fn axpy(gpu: &Gpu, n: usize, a: f32, x: DevPtr, y: DevPtr) {
+    gpu.launch(gpu.k.axpy, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::F(a), Arg::P(x), Arg::P(y)]);
+}
+
 pub fn scale(gpu: &Gpu, n: usize, factor: f32, x: DevPtr) {
     gpu.launch(gpu.k.scale, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::F(factor), Arg::P(x)]);
 }
@@ -460,6 +465,27 @@ pub fn ppo_value_loss_to(gpu: &Gpu, s: &mut Scratch, rows: usize, v: DevPtr, tar
     let inv_m = 1.0 / rows as f32;
     gpu.launch(gpu.k.ppo_value_loss, (blocks as u32, 1, 1), THREADS, &[
         Arg::I(rows as i32), Arg::P(v), Arg::P(target), Arg::F(inv_m), Arg::P(d_v), Arg::P(s.hi.ptr()),
+    ]);
+    gpu.launch(gpu.k.reduce_block_stats, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::I(1), Arg::P(s.hi.ptr()), Arg::P(out)]);
+}
+
+/// Log-probability of each row's action under `logits` (rows × n), written to `out` (rows)
+pub fn action_logp(gpu: &Gpu, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, out: DevPtr) {
+    gpu.launch(gpu.k.action_logp, (rows.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(out)]);
+}
+
+/// Floats `ppo_kl_to` writes: (sum, comp) of the KL terms
+pub const KL_STATS: usize = 2;
+
+/// Sum of the approximate KL(reference || logits) at the rows' actions over the rows whose rollout
+/// index (`idx`, u32 per row) is a multiple of `stride`, with reference log-probability
+/// `ref_logp[index / stride]`; left on the GPU at `out` (KL_STATS floats)
+#[allow(clippy::too_many_arguments)]
+pub fn ppo_kl_to(gpu: &Gpu, s: &mut Scratch, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, idx: DevPtr, stride: usize, ref_logp: DevPtr, out: DevPtr) {
+    let blocks = rows.div_ceil(THREADS as usize);
+    s.ensure(blocks * 2);
+    gpu.launch(gpu.k.ppo_kl, (blocks as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(idx), Arg::I(stride as i32), Arg::P(ref_logp), Arg::P(s.hi.ptr()),
     ]);
     gpu.launch(gpu.k.reduce_block_stats, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::I(1), Arg::P(s.hi.ptr()), Arg::P(out)]);
 }

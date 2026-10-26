@@ -65,6 +65,17 @@ impl GpuMlp {
     pub fn out_dim(&self) -> usize {
         *self.dims.last().unwrap()
     }
+    /// Device address of layer `l`'s input as of the last forward (l = 0: the network input; l:
+    /// the output of layer l - 1), batch × dims[l] values
+    pub fn act_ptr(&self, l: usize) -> crate::DevPtr {
+        self.acts[l].ptr()
+    }
+
+    /// The output of the last forward (batch × out_dim; the buffer may be longer)
+    pub fn output(&self) -> &DeviceBuffer<f32> {
+        &self.acts[self.num_layers()]
+    }
+
     fn num_layers(&self) -> usize {
         self.dims.len() - 1
     }
@@ -114,6 +125,12 @@ impl GpuMlp {
     /// Backpropagates `d_out` (device, batch × out_dim) through the last `forward`, writing (or
     /// adding, if `accumulate`) dLoss/dParams into `grads` (device, same layout as `params`)
     pub fn backward(&mut self, d_out: &DeviceBuffer<f32>, grads: &mut DeviceBuffer<f32>, accumulate: bool) {
+        self.backward_ex(d_out, grads, accumulate, None);
+    }
+
+    /// `backward` that also writes dLoss/dInput (batch × in_dim) to `d_input` if given (for
+    /// networks fed by another network's output)
+    pub fn backward_ex(&mut self, d_out: &DeviceBuffer<f32>, grads: &mut DeviceBuffer<f32>, accumulate: bool, d_input: Option<crate::DevPtr>) {
         let n = self.num_layers();
         let batch = self.batch;
         assert_eq!(self.acts.len(), n + 1, "backward called before forward");
@@ -145,6 +162,9 @@ impl GpuMlp {
                 ops::gemm_ex(&self.gpu, &mut self.scratch, Layout::Nn, batch, i, o, self.delta.ptr(), self.params.at(w), self.delta_prev.ptr(), None, false, Activation::Identity, ep);
                 std::mem::swap(&mut self.delta, &mut self.delta_prev);
                 db_done = true;
+            } else if let Some(d_in) = d_input {
+                // dX (batch × i) = dZ · W: the input has no activation of this network's
+                ops::gemm(&self.gpu, &mut self.scratch, Layout::Nn, batch, i, o, self.delta.ptr(), self.params.at(w), d_in, None, false, Activation::Identity);
             }
         }
     }
