@@ -1,0 +1,21 @@
+#:schema https://rlbot.org/schemas/agent.json
+
+# Add this file in the RLBot v5 GUI (or a match.toml) to play the trained policy.
+# Build first: cargo build --release -p bot
+# --model:     a checkpoint folder (its newest snapshot) or a folder with policy.mlp and state.bin
+# --tick-skip: must match the training config's tick_skip
+# --sample:    sample actions instead of always taking the most likely one
+
+[settings]
+name = "rlf"
+agent_id = "rlf/rlf-bot"
+run_command = "..\\..\\target\\release\\rlf-bot.exe --model ..\\..\\checkpoints\\soccar_1v1 --tick-skip 6"
+run_command_linux = "../../target/release/rlf-bot --model ../../checkpoints/soccar_1v1 --tick-skip 6"
+# One process drives all of this bot's cars (they share one copy of the policy)
+hivemind = true
+
+[details]
+description = "PPO policy trained with rlf in RocketSim."
+developer = "Rickieee"
+language = "rust"
+tags = ["1v1"]

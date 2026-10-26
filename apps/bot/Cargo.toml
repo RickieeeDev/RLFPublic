@@ -1,0 +1,17 @@
+[package]
+name = "bot"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rlf-bot"
+path = "src/main.rs"
+
+[dependencies]
+rlf-common.workspace = true
+rlf-nn.workspace = true
+rlf-env.workspace = true
+rlf-ppo.workspace = true
+rocketsim.workspace = true
+# RLBot v5 socket interface (glam off: we convert to RocketSim's types ourselves)
+rlbot = { version = "0.7.0", default-features = false }

@@ -276,3 +276,20 @@ fn per_component_shaping_equals_separate_rewards() {
     let plain = run(CombinedReward::new(vec![(Box::new(VelocityToBallReward), 2.0)]));
     assert!(plain.iter().zip(&a).any(|(p, s)| (p - s).abs() > 1e-3));
 }
+
+/// `ModeInfo::for_mode` (no arena, used by the RLBot bot) equals the info of a real arena
+#[test]
+fn mode_info_without_an_arena_matches_the_arena() {
+    for mode in MODES {
+        if init_meshes(MESHES, &[mode]).is_err() {
+            println!("skipping {mode:?}: no collision meshes");
+            continue;
+        }
+        let arena = Arena::new_with_config(rocketsim::ArenaConfig::new(mode));
+        let (a, b) = (ModeInfo::new(&arena), ModeInfo::for_mode(mode));
+        assert_eq!(a.pad_pos, b.pad_pos, "{mode:?}");
+        assert_eq!(a.pad_is_big, b.pad_is_big, "{mode:?}");
+        assert_eq!(a.pad_mirror, b.pad_mirror, "{mode:?}");
+        assert_eq!((a.extent, a.floor_z), (b.extent, b.floor_z), "{mode:?}");
+    }
+}

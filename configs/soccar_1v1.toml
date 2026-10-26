@@ -29,12 +29,12 @@ random_weight = 1.0
 # opponents' touch reward subtracted
 team_spirit = 0.0         # default: 0 = own reward, 1 = team average
 opp_scale = 0.0           # default: 1 = zero-sum (subtract the opponents' mean)
-goal = 0.0
-touch = [50.0, 0.0, 0.0]
+goal = 250.0
+touch = [5.0, 0.0, 0.0]
 touch_height_bonus = 0.0
 vel_to_ball = 2.0
-ball_to_goal = 0.0
-face_ball = 0.3
+ball_to_goal = 6.0
+face_ball = 0.1
 speed = 0.0
 save_boost = 0.0
 boost_pickup = 0.0

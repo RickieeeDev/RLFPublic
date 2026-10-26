@@ -79,12 +79,26 @@ pub struct ModeInfo {
 
 impl ModeInfo {
     pub fn new(arena: &Arena) -> Self {
-        let mode = arena.game_mode();
+        let configs = arena.get_all_boost_pad_configs();
+        Self::with_pads(arena.game_mode(), configs.iter().map(|c| c.pos).collect(), configs.iter().map(|c| c.is_big).collect())
+    }
+
+    /// The same as `new` for an arena of `mode` with the standard pads, without creating one (no
+    /// collision meshes needed). Pads are in the arena's order: RocketSim sorts them by y, then x.
+    pub fn for_mode(mode: GameMode) -> Self {
+        let mut pads: Vec<(Vec3A, bool)> = Vec::new();
+        if mode != GameMode::Dropshot && mode != GameMode::TheVoid {
+            for is_big in [false, true] {
+                pads.extend(consts::boost_pads::get_locations(mode, is_big).iter().map(|&p| (p, is_big)));
+            }
+        }
+        pads.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
+        Self::with_pads(mode, pads.iter().map(|p| p.0).collect(), pads.iter().map(|p| p.1).collect())
+    }
+
+    fn with_pads(mode: GameMode, pad_pos: Vec<Vec3A>, pad_is_big: Vec<bool>) -> Self {
         let aabb = consts::arena::get_aabb(mode);
         let extent = Vec3A::new(aabb.max.x, aabb.max.y, aabb.max.z);
-        let configs = arena.get_all_boost_pad_configs();
-        let pad_pos: Vec<Vec3A> = configs.iter().map(|c| c.pos).collect();
-        let pad_is_big = configs.iter().map(|c| c.is_big).collect();
         let pad_mirror = pad_pos
             .iter()
             .map(|&p| {
@@ -128,6 +142,26 @@ impl ModeInfo {
     pub fn opp_goal(&self, team: Team) -> Vec3A {
         self.own_goal(opponent(team))
     }
+}
+
+/// Center of Dropshot tile `index` (0..70) on `team`'s side, in the order of RocketSim's tile
+/// states (rows from the center line outward, each row along +X). Blue's tiles are at −Y; orange's
+/// are blue's rotated 180° about Z. Same construction as RocketSim's (private) tile table.
+pub fn dropshot_tile_pos(team: Team, index: usize) -> Vec3A {
+    use consts::dropshot::*;
+    let mut i = index;
+    let mut y = TILE_OFFSET_Y;
+    for row in 0..NUM_TILE_ROWS {
+        let in_row = (TILES_IN_FIRST_ROW - row) as usize;
+        if i < in_row {
+            let row_start_x = -(TILE_WIDTH_X * in_row as f32) / 2.0 + TILE_WIDTH_X / 2.0;
+            let p = Vec3A::new(row_start_x + TILE_WIDTH_X * i as f32, y, 0.0);
+            return if team == Team::Blue { -p } else { p };
+        }
+        i -= in_row;
+        y += ROW_OFFSET_Y;
+    }
+    panic!("dropshot tile index {index} out of range (0..{NUM_TILES_PER_TEAM})")
 }
 
 pub fn opponent(team: Team) -> Team {
