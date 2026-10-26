@@ -239,7 +239,10 @@ When every reward is zero-sum (`opp_scale = 1`), the mean episode return is 0 by
 | `policy_lr`, `value_lr` | `5e-4` | Adam learning rates (β = 0.9 / 0.999, ε = 1e-8) |
 | `max_grad_norm` | `0.5` | Global gradient-norm clip, applied per network |
 | `target_kl` | `0.03` | Stop the remaining epochs when an epoch's mean approx-KL exceeds 1.5 × this. Omit the key to disable. |
-| `policy_hidden`, `value_hidden` | `[512, 512]` | Hidden layer widths |
+| `policy_hidden`, `value_hidden` | `[512, 512]` | Hidden layer widths (with `shared_hidden`: the layers after the shared ones) |
+| `shared_hidden` | `[]` | Hidden layers shared by the policy and value networks, before their own. Empty = two separate networks. |
+| `shared_lr` | `policy_lr` | Adam learning rate of the shared layers |
+| `value_coef` | `0.5` | Weight of the value loss in the shared layers' gradient (policy gradient + this × value gradient) |
 | `activation` | `"relu"` | `relu`, `leaky_relu` (slope 0.01) or `tanh` |
 | `normalize_obs` | `true` | Running mean/std normalization of observations, clipped to ±10 |
 | `scale_rewards` | `true` | Divide rewards by the running RMS of discounted returns |
@@ -260,6 +263,7 @@ Everything is written to `checkpoint_dir`:
 | `snapshots/<iteration>-<id>/` | One complete checkpoint per save (the newest 2 are kept): |
 | &nbsp;&nbsp;`policy.mlp`, `value.mlp` | Network shapes, activations and parameters (`rlf_nn::io` format) |
 | &nbsp;&nbsp;`policy.adam`, `value.adam` | Adam first/second moments and step count |
+| &nbsp;&nbsp;`shared.mlp`, `shared.adam` | Only with `shared_hidden`: the shared layers and their Adam state (`policy.mlp` / `value.mlp` are still the whole networks, so playing needs only `policy.mlp`) |
 | &nbsp;&nbsp;`state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
 | &nbsp;&nbsp;`rng.bin` | Random-stream states (sampling, shuffling), so a resumed run continues them |
 | `latest` | Name of the newest complete snapshot |
@@ -267,7 +271,7 @@ Everything is written to `checkpoint_dir`:
 
 A save writes a whole new snapshot folder first and only then switches `latest` to it (written to a temporary name and renamed), so a crash mid-save leaves the previous snapshot in use. Older checkpoints with the files directly in `checkpoint_dir` still load.
 
-Resuming requires the network shapes in the config to match the checkpoint. Learning rates and other hyperparameters can be changed between runs.
+Resuming requires the network shapes in the config to match the checkpoint, including which layers are shared. Learning rates and other hyperparameters can be changed between runs.
 
 **Stopping cleanly** (each option finishes the current iteration, saves and exits):
 - Press `q`, `Esc` or `Ctrl+C` in the dashboard (`s` saves without stopping), or

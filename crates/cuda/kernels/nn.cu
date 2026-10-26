@@ -424,6 +424,11 @@ extern "C" __global__ void scale(int n, float s, float *x) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __fmul_rn(x[i], s);
 }
 
+// y += a * x, one rounding per element (fused multiply-add)
+extern "C" __global__ void axpy(int n, float a, const float *x, float *y) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = fmaf(a, x[i], y[i]);
+}
+
 // ---- reductions ----
 
 // Column sums of X (rows x cols): grid (ceil(cols / 256), chunks), chunk z covers rows_per_chunk rows.

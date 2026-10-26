@@ -1,4 +1,8 @@
-//! Proximal Policy Optimization (Schulman et al. 2017) with separate policy and value networks.
+//! Proximal Policy Optimization (Schulman et al. 2017) with separate policy and value networks,
+//! optionally behind shared layers (`shared_hidden`): the observations go through the shared
+//! layers once, and both networks continue from their output. The shared layers learn from both
+//! losses: the policy gradient plus `value_coef` times the value gradient, with their own Adam
+//! and gradient clipping.
 //!
 //! The trainer is split in two: the `Collector` steps the environments and acts with an
 //! inference-only copy of the networks, and the `Learner` owns the trainable networks. With
@@ -41,8 +45,15 @@ pub struct PpoConfig {
     pub kl_check_minibatch: bool,
     /// Optional bounded policy learning-rate adaptation using target_kl; critic LR stays fixed.
     pub adaptive_policy_lr: Option<AdaptiveLr>,
+    /// Hidden layers shared by both networks, before their own `policy_hidden` / `value_hidden`
+    /// layers. Empty: two separate networks.
+    pub shared_hidden: Vec<usize>,
     pub policy_hidden: Vec<usize>,
     pub value_hidden: Vec<usize>,
+    /// Learning rate of the shared layers (None: policy_lr). The adaptive policy LR leaves it alone.
+    pub shared_lr: Option<f32>,
+    /// Weight of the value loss (0.5 * mean squared error) in the shared layers' gradient
+    pub value_coef: f32,
     pub activation: Activation,
     pub normalize_obs: bool,
     pub scale_rewards: bool,
@@ -73,8 +84,11 @@ impl Default for PpoConfig {
             target_kl: Some(0.03),
             kl_check_minibatch: false,
             adaptive_policy_lr: None,
+            shared_hidden: Vec::new(),
             policy_hidden: vec![512, 512],
             value_hidden: vec![512, 512],
+            shared_lr: None,
+            value_coef: 0.5,
             activation: Activation::Relu,
             normalize_obs: true,
             scale_rewards: true,
@@ -139,6 +153,8 @@ pub struct IterStats {
     pub explained_variance: f32,
     pub policy_grad_norm: f32,
     pub value_grad_norm: f32,
+    /// Gradient norm of the shared layers (0 without them)
+    pub shared_grad_norm: f32,
     pub epochs_run: usize,
     /// Completed policy + value minibatch updates (an early stop can interrupt an epoch)
     pub minibatches_run: usize,
@@ -197,6 +213,10 @@ pub struct Collector<E: VecEnv> {
     pub reward_scaler: Option<RewardScaler>,
     policy: Infer,
     value: Infer,
+    /// With shared layers: the value network's own layers, and the number of shared layers. The
+    /// rollout's values then come from the shared output the policy computed at each step, so
+    /// the shared layers run once per step and there is no value pass after collection.
+    value_head: Option<(Infer, usize)>,
     gpu: Arc<Gpu>,
     input: DeviceBuffer<f32>,
     /// Final observations normalized at truncation time. The critic stays fixed during the
@@ -275,9 +295,24 @@ impl<E: VecEnv> Collector<E> {
         values.split_off(pending)
     }
 
-    pub fn sync_from(&mut self, policy: &Net, value: &Net) {
-        self.policy.copy_params_from(&policy.mlp);
-        self.value.copy_params_from(&value.mlp);
+    /// Takes the learner's current parameters (shared layers first, in the stacked networks)
+    pub fn sync_from(&mut self, l: &Learner) {
+        match &l.shared {
+            Some(s) => {
+                let n = s.mlp.num_params();
+                self.policy.copy_params_at(&s.mlp, 0);
+                self.policy.copy_params_at(&l.policy.mlp, n);
+                self.value.copy_params_at(&s.mlp, 0);
+                self.value.copy_params_at(&l.value.mlp, n);
+            }
+            None => {
+                self.policy.copy_params_from(&l.policy.mlp);
+                self.value.copy_params_from(&l.value.mlp);
+            }
+        }
+        if let Some((head, _)) = &mut self.value_head {
+            head.copy_params_from(&l.value.mlp);
+        }
         // Complete the copies before another thread's stream reads these parameters
         self.gpu.sync();
     }
@@ -306,6 +341,11 @@ impl<E: VecEnv> Collector<E> {
         rlf_cuda::ops::normalize_obs(&gpu, len, d, self.raw_dev.ptr(), self.mean_dev.ptr(), self.inv_dev.ptr(), clip, obs_out);
         let logits = self.policy.mlp.forward_from(obs_out, len).ptr();
         rlf_cuda::ops::sample_actions(&gpu, len, na, logits, self.rng_dev.at(start * 8), act_out, logp_out);
+        if let Some((head, layers)) = &mut self.value_head {
+            // The values from the shared layers' output the policy just computed: only the value
+            // network's own layers run (copied into the rollout by `launch`)
+            head.mlp.forward_from(self.policy.mlp.act_ptr(*layers), len);
+        }
         let dst = &mut self.actions_host[slot];
         if dst.is_pinned() {
             // SAFETY: act_out holds len actions; the staging buffer is only read after the next `wait`
@@ -342,6 +382,7 @@ impl<E: VecEnv> Collector<E> {
         let o = t * n + start;
         if !(self.use_graphs && self.graphs_possible()) {
             self.enqueue(start, len, slot, g.obs.at(o * d), g.actions.at(o), g.logp.at(o));
+            self.store_values(g, o, len);
             return;
         }
         let key = (start, len, slot);
@@ -370,6 +411,14 @@ impl<E: VecEnv> Collector<E> {
         self.obs_stage.copy_into(&mut g.obs, o * d, len * d);
         self.act_stage.copy_into(&mut g.actions, o, len);
         self.logp_stage.copy_into(&mut g.logp, o, len);
+        self.store_values(g, o, len);
+    }
+
+    /// With shared layers: the values the last `enqueue` computed go to rollout rows o..o + len
+    fn store_values(&self, g: &mut RolloutGpu, o: usize, len: usize) {
+        if let Some((head, _)) = &self.value_head {
+            head.mlp.output().copy_into(&mut g.values, o, len);
+        }
     }
 
     /// Waits for the queued GPU work (one wait per launch: on Windows (WDDM) each wait while
@@ -464,16 +513,19 @@ impl<E: VecEnv> Collector<E> {
         }
         self.infer_secs = self.norm_secs + self.gpu_secs;
 
-        // Values for GAE: one batched pass over the whole rollout after collecting it, instead of a
-        // small forward every step (the parameters do not change during a collection, so the
-        // values are the same, and large batches run the GEMMs about twice as efficiently)
-        let d = self.env.obs_dim();
-        let total = r.steps * n;
-        let mut start = 0;
-        while start < total {
-            let rows = VALUE_CHUNK.min(total - start);
-            self.value.mlp.forward_from(g.obs.at(start * d), rows).copy_into(&mut g.values, start, rows);
-            start += rows;
+        // Values for GAE. Separate networks: one batched pass over the whole rollout after
+        // collecting it, instead of a small forward every step (the parameters do not change
+        // during a collection, so the values are the same, and large batches run the GEMMs about
+        // twice as efficiently). Shared layers: already computed at each step.
+        if self.value_head.is_none() {
+            let d = self.env.obs_dim();
+            let total = r.steps * n;
+            let mut start = 0;
+            while start < total {
+                let rows = VALUE_CHUNK.min(total - start);
+                self.value.mlp.forward_from(g.obs.at(start * d), rows).copy_into(&mut g.values, start, rows);
+                start += rows;
+            }
         }
         g.values.download(&mut r.values);
         let last = self.complete_bootstraps(r);
@@ -501,20 +553,25 @@ struct LearnerBuffers {
     mb_ret: DeviceBuffer<f32>,
     d_logits: DeviceBuffer<f32>,
     d_v: DeviceBuffer<f32>,
+    /// Gradients at the shared layers' output: from the policy (then the sum), from the value net
+    d_feat: DeviceBuffer<f32>,
+    d_feat_v: DeviceBuffer<f32>,
     /// Per-minibatch stats written by the GPU during an epoch, downloaded once at its end
     stats: DeviceBuffer<f32>,
     scratch: Scratch,
 }
 
 /// Floats per minibatch in `LearnerBuffers::stats`: policy loss sums, policy norm control,
-/// value loss sums, value norm control
-const SLOT: usize = gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS + gops::NORM_CTL;
+/// value loss sums, value norm control, shared-layer norm control
+const SLOT: usize = SHARED_CTL + gops::NORM_CTL;
+/// Offset of the shared layers' norm control in a slot
+const SHARED_CTL: usize = gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS + gops::NORM_CTL;
 
 /// Loss statistics are sample-weighted, while gradient norms describe optimizer steps.
 #[derive(Default)]
 struct UpdateTotals {
     sums: [CompSum; 5],
-    norms: [CompSum; 2],
+    norms: [CompSum; 3],
     samples: usize,
     batches: usize,
 }
@@ -526,6 +583,7 @@ impl UpdateTotals {
         self.sums[4].add_comp(CompSum { sum: st[vo], comp: st[vo + 1] });
         self.norms[0].add(st[gops::POLICY_STATS]);
         self.norms[1].add(st[vo + gops::VALUE_STATS]);
+        self.norms[2].add(st[SHARED_CTL]);
         self.samples += rows;
         self.batches += 1;
     }
@@ -537,6 +595,7 @@ impl UpdateTotals {
         stats.value_loss = 0.5 * mean(self.sums[4]);
         stats.policy_grad_norm = self.norms[0].value() / self.batches.max(1) as f32;
         stats.value_grad_norm = self.norms[1].value() / self.batches.max(1) as f32;
+        stats.shared_grad_norm = self.norms[2].value() / self.batches.max(1) as f32;
         stats.minibatches_run = self.batches;
     }
 }
@@ -545,8 +604,11 @@ impl UpdateTotals {
 /// minibatches are gathered from the GPU rollout and the losses computed by kernels; only the
 /// advantages and returns go up and a few statistics come back.
 pub struct Learner {
+    /// The policy and value networks: with shared layers, the parts after them
     pub policy: Net,
     pub value: Net,
+    /// The shared layers, if any
+    pub shared: Option<Net>,
     cfg: PpoConfig,
     pub(crate) rng: Rng,
     order: Vec<u32>,
@@ -554,9 +616,62 @@ pub struct Learner {
 }
 
 impl Learner {
+    /// The whole policy network (shared layers included) as a CPU network
+    pub fn policy_cpu(&self) -> Mlp {
+        match &self.shared {
+            Some(s) => Mlp::stack(&s.to_cpu(), &self.policy.to_cpu()),
+            None => self.policy.to_cpu(),
+        }
+    }
+
+    /// The whole value network (shared layers included) as a CPU network
+    pub fn value_cpu(&self) -> Mlp {
+        match &self.shared {
+            Some(s) => Mlp::stack(&s.to_cpu(), &self.value.to_cpu()),
+            None => self.value.to_cpu(),
+        }
+    }
+
+    fn whole_dims(&self, net: &Net) -> Vec<usize> {
+        match &self.shared {
+            Some(s) => s.mlp.dims().iter().chain(&net.mlp.dims()[1..]).copied().collect(),
+            None => net.mlp.dims().to_vec(),
+        }
+    }
+
+    /// Layer sizes of the whole policy network, input to output
+    pub fn policy_dims(&self) -> Vec<usize> {
+        self.whole_dims(&self.policy)
+    }
+
+    /// Layer sizes of the whole value network, input to output
+    pub fn value_dims(&self) -> Vec<usize> {
+        self.whole_dims(&self.value)
+    }
+
+    /// Parameters of the shared layers (0 without them)
+    pub fn shared_params(&self) -> usize {
+        self.shared.as_ref().map_or(0, |s| s.mlp.num_params())
+    }
+
+    /// Parameters of the whole policy network, shared layers included
+    pub fn policy_params(&self) -> usize {
+        self.shared_params() + self.policy.mlp.num_params()
+    }
+
+    /// Parameters of the whole value network, shared layers included
+    pub fn value_params(&self) -> usize {
+        self.shared_params() + self.value.mlp.num_params()
+    }
+
+    /// Trainable parameters, each counted once (the shared layers serve both networks)
+    pub fn trainable_params(&self) -> usize {
+        self.policy_params() + self.value.mlp.num_params()
+    }
+
     fn update(&mut self, r: &Rollout, g: &RolloutGpu, stats: &mut IterStats) {
         let gpu = self.policy.mlp.gpu().clone();
-        let d = self.policy.mlp.in_dim();
+        let d = self.shared.as_ref().unwrap_or(&self.policy).mlp.in_dim();
         let na = self.policy.out_dim();
         let total = r.len();
         let mb = self.cfg.minibatch_size.min(total);
@@ -572,6 +687,10 @@ impl Learner {
         dv.mb_actions.ensure(mb);
         dv.mb_obs.ensure(mb * d);
         dv.d_logits.ensure(mb * na);
+        if let Some(s) = &self.shared {
+            dv.d_feat.ensure(mb * s.out_dim());
+            dv.d_feat_v.ensure(mb * s.out_dim());
+        }
         if self.order.len() != total {
             self.order = (0..total as u32).collect();
         }
@@ -603,7 +722,12 @@ impl Learner {
                 // Nothing in a minibatch waits for the GPU: losses, norms and clip factors stay on it
                 let (p_stats, p_ctl) = (dv.stats.at(slot), dv.stats.at(slot + gops::POLICY_STATS));
                 let (v_stats, v_ctl) = (dv.stats.at(slot + gops::POLICY_STATS + gops::NORM_CTL), dv.stats.at(slot + gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS));
-                let logits = self.policy.forward_dev(&dv.mb_obs, m).ptr();
+                // Both networks start from the shared layers' output, computed once
+                let x = match &mut self.shared {
+                    Some(s) => s.forward_dev(&dv.mb_obs, m).ptr(),
+                    None => dv.mb_obs.ptr(),
+                };
+                let logits = self.policy.forward_ptr(x, m).ptr();
                 gops::ppo_policy_loss_to(
                     &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
                 );
@@ -623,11 +747,17 @@ impl Learner {
                         break;
                     }
                 }
-                self.policy.train_step_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl);
+                let shared = self.shared.is_some();
+                self.policy.train_step_input_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl, shared.then(|| dv.d_feat.ptr()));
 
-                let v = self.value.forward_dev(&dv.mb_obs, m).ptr();
+                let v = self.value.forward_ptr(x, m).ptr();
                 gops::ppo_value_loss_to(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr(), v_stats);
-                self.value.train_step_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl);
+                self.value.train_step_input_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl, shared.then(|| dv.d_feat_v.ptr()));
+                if let Some(s) = &mut self.shared {
+                    // Gradient of policy loss + value_coef * value loss at the shared output
+                    gops::axpy(&gpu, m * s.out_dim(), self.cfg.value_coef, dv.d_feat_v.ptr(), dv.d_feat.ptr());
+                    s.train_step_to(&dv.d_feat, self.cfg.max_grad_norm, dv.stats.at(slot + SHARED_CTL));
+                }
                 sizes.push(m);
                 start += m;
             }
@@ -687,7 +817,8 @@ impl<E: VecEnv + Send> Trainer<E> {
     pub fn new(env: E, cfg: PpoConfig, gpu: &Arc<Gpu>) -> Self {
         let (n, d, a) = (env.num_agents(), env.obs_dim(), env.num_actions());
         assert!(n > 0 && cfg.steps_per_iter > 0 && cfg.epochs > 0 && cfg.minibatch_size > 0, "PPO batch sizes and epochs must be positive");
-        assert!([cfg.policy_lr, cfg.value_lr].iter().all(|lr| lr.is_finite() && *lr >= 0.0), "learning rates must be finite and nonnegative");
+        assert!([cfg.policy_lr, cfg.value_lr, cfg.shared_lr.unwrap_or(0.0)].iter().all(|lr| lr.is_finite() && *lr >= 0.0), "learning rates must be finite and nonnegative");
+        assert!(cfg.value_coef.is_finite() && cfg.value_coef >= 0.0, "value_coef must be finite and nonnegative");
         assert!(cfg.target_kl.is_none_or(|v| v.is_finite() && v > 0.0), "target_kl must be positive and finite");
         if let Some(lr) = cfg.adaptive_policy_lr {
             assert!(cfg.target_kl.is_some(), "adaptive policy LR requires target_kl");
@@ -696,8 +827,18 @@ impl<E: VecEnv + Send> Trainer<E> {
         }
         let mut rng = Rng::new(cfg.seed);
         // Small policy output gain: near-uniform initial action distribution
-        let policy_mlp = build_mlp(d, &cfg.policy_hidden, a, cfg.activation, 0.01, &mut rng);
-        let value_mlp = build_mlp(d, &cfg.value_hidden, 1, cfg.activation, 1.0, &mut rng);
+        let head_in = cfg.shared_hidden.last().copied().unwrap_or(d);
+        let policy_mlp = build_mlp(head_in, &cfg.policy_hidden, a, cfg.activation, 0.01, &mut rng);
+        let value_mlp = build_mlp(head_in, &cfg.value_hidden, 1, cfg.activation, 1.0, &mut rng);
+        // Shared layers: hidden layers throughout (their output has the hidden activation)
+        let shared_mlp = (!cfg.shared_hidden.is_empty()).then(|| {
+            let mut dims = vec![d];
+            dims.extend_from_slice(&cfg.shared_hidden);
+            let mut mlp = Mlp::new(&dims, cfg.activation, cfg.activation);
+            init::init_orthogonal(&mut mlp, 2f32.sqrt(), 2f32.sqrt(), &mut rng);
+            mlp
+        });
+        let whole = |head: &Mlp| shared_mlp.as_ref().map_or_else(|| head.clone(), |s| Mlp::stack(s, head));
         // Per-agent RNG streams, continued on the GPU (as pairs of 32-bit words)
         let rng_words: Vec<u32> = (0..n).flat_map(|i| rng.fork(i as u64).state().into_iter().flat_map(|s| [s as u32, (s >> 32) as u32])).collect();
         let mut env = env;
@@ -707,8 +848,9 @@ impl<E: VecEnv + Send> Trainer<E> {
         let collector = Collector {
             obs_norm: cfg.normalize_obs.then(|| ObsNormalizer::new(d)),
             reward_scaler: cfg.scale_rewards.then(|| RewardScaler::new(n, cfg.gamma)),
-            policy: Infer::new(gpu, &policy_mlp),
-            value: Infer::new(gpu, &value_mlp),
+            policy: Infer::new(gpu, &whole(&policy_mlp)),
+            value: Infer::new(gpu, &whole(&value_mlp)),
+            value_head: (!cfg.shared_hidden.is_empty()).then(|| (Infer::new(gpu, &value_mlp), cfg.shared_hidden.len())),
             gpu: gpu.clone(),
             input: DeviceBuffer::zeros(gpu, 0),
             bootstrap_obs: Vec::new(),
@@ -745,6 +887,7 @@ impl<E: VecEnv + Send> Trainer<E> {
         let learner = Learner {
             policy: Net::new(gpu, policy_mlp, cfg.policy_lr),
             value: Net::new(gpu, value_mlp, cfg.value_lr),
+            shared: shared_mlp.map(|m| Net::new(gpu, m, cfg.shared_lr.unwrap_or(cfg.policy_lr))),
             cfg: cfg.clone(),
             rng: rng.fork(u64::MAX),
             order: Vec::new(),
@@ -759,6 +902,8 @@ impl<E: VecEnv + Send> Trainer<E> {
                 mb_ret: z(),
                 d_logits: z(),
                 d_v: z(),
+                d_feat: z(),
+                d_feat_v: z(),
                 stats: z(),
                 scratch: Scratch::new(gpu),
             },
@@ -834,7 +979,7 @@ impl<E: VecEnv + Send> Trainer<E> {
         stats.collect_sample_secs = self.collector.sample_secs;
         // The learner's updates must be complete before the collector's thread reads the parameters
         self.learner.policy.mlp.gpu().sync();
-        self.collector.sync_from(&self.learner.policy, &self.learner.value);
+        self.collector.sync_from(&self.learner);
         self.spare = Some(current);
 
         stats.steps = self.cfg.steps_per_iter * self.collector.env.num_agents();
@@ -885,7 +1030,13 @@ impl<E: VecEnv + Send> Trainer<E> {
         let rows = raw_obs.len() / d;
         let mut x = vec![0.0; raw_obs.len()];
         self.collector.normalize_into(raw_obs, &mut x);
-        let logits = self.learner.policy.forward(&x, rows).to_vec();
+        let logits = match &mut self.learner.shared {
+            Some(s) => {
+                let feats = s.forward(&x, rows).to_vec();
+                self.learner.policy.forward(&feats, rows).to_vec()
+            }
+            None => self.learner.policy.forward(&x, rows).to_vec(),
+        };
         let mut lp = vec![0.0f32; na];
         logits
             .chunks(na)
@@ -1030,6 +1181,33 @@ mod tests {
         }
         let want_last: Vec<f32> = c.buf.obs.iter().map(|&x| 2.0f32.mul_add(x, 1.0)).collect();
         assert_eq!(last, want_last);
+    }
+
+    /// With shared layers the rollout's values come from the policy's shared output at each step
+    /// (graphs and the two-half pipeline on): they must be the value network's values for the
+    /// stored observations
+    #[test]
+    fn shared_layer_values_match_the_value_network() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        for (pipeline, cuda_graphs) in [(false, false), (true, true)] {
+            let cfg = PpoConfig { steps_per_iter: 6, shared_hidden: vec![48, 40], policy_hidden: vec![32], value_hidden: vec![24], pipeline, cuda_graphs, ..PpoConfig::default() };
+            let mut trainer = Trainer::new(crate::cartpole::CartPole::new(300, 7), cfg, &gpu);
+            // Train a little so the value network is not at its initialization
+            for _ in 0..2 {
+                trainer.iterate();
+            }
+            let (mut r, mut g) = trainer.new_rollout();
+            let c = &mut trainer.collector;
+            c.collect(&mut r, &mut g);
+            let rows = r.len();
+            let want = c.value.mlp.forward_from(g.obs.ptr(), rows).to_vec();
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+            let worst = r.values.iter().zip(&want).map(|(a, b)| (a - b).abs() / scale).fold(0.0f32, f32::max);
+            assert!(worst < 1e-5, "pipeline {pipeline}: per-step values differ from the value network by {worst:e} (relative to max)");
+        }
     }
 
     #[test]

@@ -118,8 +118,11 @@ struct Ppo {
     adaptive_policy_lr: bool,
     policy_lr_min: Option<f32>,
     policy_lr_max: Option<f32>,
+    shared_hidden: Vec<usize>,
     policy_hidden: Vec<usize>,
     value_hidden: Vec<usize>,
+    shared_lr: Option<f32>,
+    value_coef: f32,
     activation: String,
     normalize_obs: bool,
     scale_rewards: bool,
@@ -147,8 +150,11 @@ impl Default for Ppo {
             adaptive_policy_lr: false,
             policy_lr_min: None,
             policy_lr_max: None,
+            shared_hidden: d.shared_hidden,
             policy_hidden: d.policy_hidden,
             value_hidden: d.value_hidden,
+            shared_lr: d.shared_lr,
+            value_coef: d.value_coef,
             activation: "relu".into(),
             normalize_obs: d.normalize_obs,
             scale_rewards: d.scale_rewards,
@@ -340,8 +346,11 @@ fn main() {
             min: p.policy_lr_min.unwrap_or(p.policy_lr * 0.1),
             max: p.policy_lr_max.unwrap_or(p.policy_lr * 3.0),
         }),
+        shared_hidden: p.shared_hidden.clone(),
         policy_hidden: p.policy_hidden.clone(),
         value_hidden: p.value_hidden.clone(),
+        shared_lr: p.shared_lr,
+        value_coef: p.value_coef,
         activation: parse_activation(&p.activation),
         normalize_obs: p.normalize_obs,
         scale_rewards: p.scale_rewards,
@@ -388,7 +397,8 @@ fn main() {
                 serde_json::json!({
                     "seed": seed, "agents": n_agents, "arenas": n_envs, "obs_dim": obs_dim, "actions": n_actions,
                     "steps_per_iter": steps_per_iter, "gpu": gpu.name,
-                    "policy_dims": trainer.learner.policy.mlp.dims(), "value_dims": trainer.learner.value.mlp.dims(),
+                    "policy_dims": trainer.learner.policy_dims(), "value_dims": trainer.learner.value_dims(),
+                    "shared_layers": trainer.cfg.shared_hidden.len(),
                 }),
             );
         }
@@ -402,6 +412,12 @@ fn main() {
     }
 
     let use_tui = cfg.tui && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let l = &trainer.learner;
+    let (policy_net, value_net) = (format!("{:?} {} params", l.policy_dims(), si(l.policy_params() as f32)), format!("{:?} {} params", l.value_dims(), si(l.value_params() as f32)));
+    let total_note = match trainer.cfg.shared_hidden.len() {
+        0 => format!("{} trainable", si(l.trainable_params() as f32)),
+        n => format!("first {n} hidden layers shared ({}), {} trainable", si(l.shared_params() as f32), si(l.trainable_params() as f32)),
+    };
     let controls = Arc::new(tui::Controls::default());
     let ui = if use_tui {
         let mut groups: Vec<String> = Vec::new();
@@ -413,8 +429,8 @@ fn main() {
             gpu: gpu.name.clone(),
             arenas: groups.join(" + "),
             agents: n_agents,
-            policy: format!("{:?}", trainer.learner.policy.mlp.dims()),
-            value: format!("{:?}", trainer.learner.value.mlp.dims()),
+            policy: policy_net.clone(),
+            value: format!("{value_net} ({total_note})"),
             steps_per_iter,
             epochs: trainer.cfg.epochs,
             overlap: trainer.cfg.overlap,
@@ -444,7 +460,7 @@ fn main() {
         println!("rlf training ({path})");
         println!("  gpu       {}", gpu.name);
         println!("  arenas    {n_envs} ({n_agents} agents), obs {obs_dim}, {n_actions} actions, tick skip {}", cfg.tick_skip);
-        println!("  networks  policy {:?}, value {:?}", trainer.learner.policy.mlp.dims(), trainer.learner.value.mlp.dims());
+        println!("  networks  policy {policy_net}, value {value_net} ({total_note})");
         println!("  rollout   {} steps per iteration, {} epochs, overlap {}", si(steps_per_iter as f32), trainer.cfg.epochs, if trainer.cfg.overlap { "on" } else { "off" });
         for l in &startup {
             println!("  {l}");

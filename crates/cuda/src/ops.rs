@@ -282,6 +282,11 @@ pub fn norm(gpu: &Gpu, s: &mut Scratch, n: usize, x: DevPtr) -> f32 {
     total.value().sqrt()
 }
 
+/// y += a · x (n elements, one fused multiply-add each)
+pub fn axpy(gpu: &Gpu, n: usize, a: f32, x: DevPtr, y: DevPtr) {
+    gpu.launch(gpu.k.axpy, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::F(a), Arg::P(x), Arg::P(y)]);
+}
+
 pub fn scale(gpu: &Gpu, n: usize, factor: f32, x: DevPtr) {
     gpu.launch(gpu.k.scale, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::F(factor), Arg::P(x)]);
 }

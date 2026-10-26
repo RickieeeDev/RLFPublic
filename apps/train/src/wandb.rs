@@ -259,6 +259,9 @@ fn metrics(s: &IterStats, tick_skip: u32) -> Map<String, Value> {
     put("learn/explained_variance", s.explained_variance);
     put("learn/policy_grad_norm", s.policy_grad_norm);
     put("learn/value_grad_norm", s.value_grad_norm);
+    if s.shared_grad_norm > 0.0 {
+        put("learn/shared_grad_norm", s.shared_grad_norm);
+    }
     put("learn/epochs", s.epochs_run as f32);
     put("learn/minibatches", s.minibatches_run as f32);
     put("learn/policy_lr", s.policy_lr);

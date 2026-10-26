@@ -1,0 +1,77 @@
+# rlf training config. Run: target\release\train.exe configs\soccar_1v1.toml
+# Create a file named STOP in the checkpoint folder to save and exit cleanly.
+
+seed = -1
+meshes = "collision_meshes"
+checkpoint_dir = "checkpoints/soccar_1v1"
+checkpoint_every = 20     # iterations
+resume = true             # continue from checkpoint_dir if it has a checkpoint
+tick_skip = 6            # physics ticks (120 Hz) per decision
+tui = false                # live dashboard (q = save & quit, s = save now); false = plain lines
+tui_fps = 2               # dashboard redraws per second (lower = more CPU left for the sim)
+
+# Any mix of modes and team sizes (blue/orange 0-3). Modes: soccar, hoops, heatseeker, snowday, dropshot
+[[arenas]]
+mode = "soccar"
+blue = 1
+orange = 1
+count = 4096              # many arenas: per-step overheads are shared by more agents
+
+[episodes]
+timeout_seconds = 300.0   # truncate after this much game time
+no_touch_seconds = 15.0   # truncate when nobody touched the ball for this long
+kickoff_weight = 1.0      # how episodes start
+random_weight = 1.0
+
+[rewards]
+# Each reward is a weight (uses the defaults below), or [weight, team_spirit, opp_scale] for its
+# own team shaping, e.g. touch = [10.0, 0.3, 0.5]: 30% shared with the team, half of the
+# opponents' touch reward subtracted
+team_spirit = 0.0         # default: 0 = own reward, 1 = team average
+opp_scale = 0.0           # default: 1 = zero-sum (subtract the opponents' mean)
+goal = 200.0
+touch = [5.0, 0.0, 1.0]
+touch_height_bonus = 2.0
+vel_to_ball = 1.0
+ball_to_goal = 6.0
+face_ball = 0.0
+speed = 0.0
+save_boost = 0.0
+boost_pickup = 50.0
+demo = 0.0
+air = 0.5
+
+[ppo]
+steps_per_iter = 50       # per agent: 4096 agents x 25 = 102,400 steps per iteration
+epochs = 1
+minibatch_size = 51200    # 4 updates per epoch
+gamma = 0.991
+gae_lambda = 0.95
+clip = 0.2
+ent_coef = 0.01
+policy_lr = 1e-4
+value_lr = 1e-4
+max_grad_norm = 0.5
+target_kl = 0.03
+kl_check_minibatch = true # stop before another update once the policy has drifted too far
+adaptive_policy_lr = false # optional KL-based LR adaptation; enable for a controlled comparison
+policy_lr_min = 1e-5
+policy_lr_max = 3e-4
+policy_hidden = [1024, 1024, 1024, 1024]
+value_hidden = [1024, 1024, 1024, 1024]
+activation = "leaky_relu"
+normalize_obs = true
+scale_rewards = true
+overlap = true            # collect the next rollout while training (policy one update behind)
+pipeline = true           # CPU steps half the arenas while the GPU runs the other half
+cuda_graphs = true        # replay each half-step's inference as one recorded GPU graph
+
+[wandb]
+enabled = true            # log every iteration to Weights & Biases (needs: python -m pip install wandb)
+project = "rlf"
+entity = ""               # team or username; empty = your default
+name = "rlf run"                 # run name; empty = the checkpoint folder's name
+group = ""
+tags = []
+python = "python"         # the Python that has the wandb package
+log_every = 2             # one point per 8 iterations (counts added up, everything else averaged)

@@ -277,19 +277,21 @@ fn mlp_matches_cpu_backend() {
         let mut ws = Workspace::default();
         let cpu_out = mlp.forward(&x, batch, &mut ws).to_vec();
         let mut cpu_grads = vec![0.0; mlp.num_params()];
-        mlp.backward(&mut ws, &d, &mut cpu_grads, false, false);
+        let cpu_dx = mlp.backward(&mut ws, &d, &mut cpu_grads, false, true).unwrap().to_vec();
 
         let mut gm = GpuMlp::from_cpu(&g, &mlp);
         let dx = DeviceBuffer::from_slice(&g, &x);
         let gpu_out = gm.forward(&dx, batch).to_vec()[..batch * 9].to_vec();
         let dd = DeviceBuffer::from_slice(&g, &d);
         let mut grads = DeviceBuffer::zeros(&g, gm.num_params());
-        gm.backward(&dd, &mut grads, false);
+        // The input gradient (for a network feeding this one) comes with the parameter gradients
+        let d_in = DeviceBuffer::<f32>::zeros(&g, batch * 29);
+        gm.backward_ex(&dd, &mut grads, false, Some(d_in.ptr()));
         let gpu_grads = grads.to_vec();
 
-        let (eo, eg) = (max_rel(&gpu_out, &cpu_out), max_rel(&gpu_grads, &cpu_grads));
-        println!("{hidden:?}/{out_act:?} batch {batch}: output diff {eo:e}, grad diff {eg:e} (relative to max)");
-        assert!(eo < 1e-5 && eg < 1e-5, "GPU and CPU disagree: out {eo:e}, grads {eg:e}");
+        let (eo, eg, ei) = (max_rel(&gpu_out, &cpu_out), max_rel(&gpu_grads, &cpu_grads), max_rel(&d_in.to_vec(), &cpu_dx));
+        println!("{hidden:?}/{out_act:?} batch {batch}: output diff {eo:e}, grad diff {eg:e}, input grad diff {ei:e} (relative to max)");
+        assert!(eo < 1e-5 && eg < 1e-5 && ei < 1e-5, "GPU and CPU disagree: out {eo:e}, grads {eg:e}, input grads {ei:e}");
     }
 }
 
