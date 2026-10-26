@@ -2,11 +2,18 @@
 //!
 //!   play [checkpoint_dir] [--mode soccar] [--blue 1] [--orange 1] [--greedy] [--speed 1.0]
 //!        [--tick-skip 8] [--episode-secs 300] [--reload-secs 10] [--meshes collision_meshes]
-//!        [--camera follow1|birds|director|auto1|free]
+//!        [--camera follow1|birds|director|auto1|free] [--config train.toml] [--no-rewards]
 //!
 //! Every car is driven by the policy, except a car you take over in the viewer. The policy is
 //! reloaded whenever the checkpoint changes, so you can watch a training run improve live.
+//!
+//! A panel in the viewer shows each car's reward per component, computed as in training from the
+//! training config: `--config`, or the copy the train app keeps in the checkpoint folder. That
+//! config's tick_skip is also used unless `--tick-skip` is given.
+//!
 //! Needs `rocketsim-viewer` on PATH (cargo install --locked rocketsim_viewer --version 0.3.2).
+
+mod rewards;
 
 use rlf_common::Rng;
 use rlf_env::{ActionParser, DefaultObs, DiscreteActions, GameState, ModeInfo, ObsBuilder, init_meshes, parse_mode};
@@ -84,7 +91,7 @@ impl Args {
         while i < raw.len() {
             let a = &raw[i];
             if let Some(key) = a.strip_prefix("--") {
-                if key == "greedy" {
+                if key == "greedy" || key == "no-rewards" {
                     flags.push(key.to_string());
                 } else {
                     let v = raw.get(i + 1).unwrap_or_else(|| fail(format!("missing value for --{key}")));
@@ -143,6 +150,14 @@ fn decide(policy: &Policy, state: &GameState, info: &ModeInfo, obs: &DefaultObs,
         .collect()
 }
 
+/// After a reset: events from before it don't count, and the reward panel starts a new episode
+fn new_episode(state: &mut GameState, panel: &mut Option<rewards::RewardPanel>) {
+    state.clear_events();
+    if let Some(p) = panel {
+        p.new_episode();
+    }
+}
+
 fn main() {
     let args = Args::parse();
     let mode_name: String = args.get("mode", "soccar".to_string());
@@ -153,7 +168,9 @@ fn main() {
     }
     let greedy = args.flags.iter().any(|f| f == "greedy");
     let speed: f32 = args.get("speed", 1.0);
-    let tick_skip: u32 = args.get("tick-skip", 8);
+    let explicit_config: Option<PathBuf> = args.opts.get("config").map(PathBuf::from);
+    let settings = rewards::load_settings(&args.dir, explicit_config.as_deref()).unwrap_or_else(|e| fail(e));
+    let tick_skip: u32 = args.get("tick-skip", settings.as_ref().and_then(|s| s.tick_skip).unwrap_or(8));
     let episode_ticks = (args.get::<f32>("episode-secs", 300.0) * 120.0) as u64;
     let reload_every = Duration::from_secs_f32(args.get("reload-secs", 10.0));
     let meshes: String = args.get("meshes", "collision_meshes".to_string());
@@ -195,6 +212,8 @@ fn main() {
         ));
     }
 
+    let show_rewards = !args.flags.iter().any(|f| f == "no-rewards");
+    let mut panel = settings.as_ref().filter(|_| show_rewards).map(|s| rewards::RewardPanel::new(&s.rewards, arena.debug_renderer()));
     let n_cars = blue + orange;
     println!("rlf play: {mode:?} {blue}v{orange}, {} actions, speed {speed}x", if greedy { "greedy" } else { "sampled" });
     println!("  checkpoint  {} (iteration {}, {:.1}M steps)", args.dir.display(), policy.iteration, policy.total_steps as f64 / 1e6);
@@ -202,6 +221,11 @@ fn main() {
     println!("              press any driving key to take the followed car over (back to the policy 2s after you stop)");
     println!("              viewer reset = new kickoff, launch = ball up, dribble = ball onto your car");
     println!("  reload      the policy reloads when the checkpoint changes (checked every {:.0}s)", reload_every.as_secs_f32());
+    match (&settings, show_rewards) {
+        (Some(s), true) => println!("  rewards     panel in the viewer, from {} (tick skip {tick_skip})", s.source.display()),
+        (Some(_), false) => println!("  rewards     panel off (--no-rewards)"),
+        (None, _) => println!("  rewards     no panel: no train_config.toml in the checkpoint folder (train once with this build, or pass --config)"),
+    }
 
     let mut ws = Workspace::default();
     let mut controls = vec![CarControls::default(); n_cars];
@@ -219,6 +243,10 @@ fn main() {
             // A new policy decision every tick_skip ticks, from the state the cars see now
             if tick % tick_skip as u64 == 0 && goal_countdown.is_none() {
                 state.refresh(&arena);
+                // The reward of the step that just ended, as training computes it
+                if let Some(p) = &mut panel {
+                    p.step(&state, &info);
+                }
                 let acts = decide(&policy, &state, &info, &obs, greedy, &mut rng, &mut ws);
                 for (car, &a) in acts.iter().enumerate() {
                     controls[car] = actions.parse(a, &state, car);
@@ -257,6 +285,7 @@ fn main() {
                 arena.reset_to_random_kickoff(Some(rng.next_u64()));
                 since_kickoff = 0;
                 goal_countdown = None;
+                new_episode(&mut state, &mut panel);
             }
             if requests & ACTION_LAUNCH != 0 {
                 let v = Vec3A::new(rng.range_f32(-800.0, 800.0), rng.range_f32(-800.0, 800.0), 1800.0);
@@ -283,6 +312,7 @@ fn main() {
                     arena.reset_to_random_kickoff(Some(rng.next_u64()));
                     since_kickoff = 0;
                     goal_countdown = None;
+                    new_episode(&mut state, &mut panel);
                 }
                 Some(t) => goal_countdown = Some(t - 1),
                 None if arena.is_ball_scored() => {
@@ -291,11 +321,19 @@ fn main() {
                     score[scorer as usize] += 1;
                     println!("  GOAL {scorer:?}   blue {} - {} orange   ({:.1}s after kickoff)", score[0], score[1], since_kickoff as f32 / 120.0);
                     goal_countdown = Some(GOAL_REPLAY_TICKS);
+                    // A goal ends training's step at once, with the goal in that step's reward
+                    if let Some(p) = &mut panel {
+                        state.refresh(&arena);
+                        state.goal_scored_by = Some(scorer);
+                        p.step(&state, &info);
+                        state.clear_events();
+                    }
                 }
                 None if since_kickoff >= episode_ticks => {
                     println!("  no goal for {:.0}s: new kickoff", since_kickoff as f32 / 120.0);
                     arena.reset_to_random_kickoff(Some(rng.next_u64()));
                     since_kickoff = 0;
+                    new_episode(&mut state, &mut panel);
                 }
                 None => {}
             }

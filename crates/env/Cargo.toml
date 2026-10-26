@@ -7,3 +7,7 @@ edition.workspace = true
 rlf-common.workspace = true
 rocketsim.workspace = true
 rayon.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+toml.workspace = true

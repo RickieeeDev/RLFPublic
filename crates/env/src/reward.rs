@@ -87,6 +87,9 @@ pub struct CombinedReward {
     scratch: Vec<f32>,
     total: Vec<f32>,
     stats: Vec<(CompSum, u64)>,
+    /// With `with_breakdown`: per component, each car's contribution to the last computed reward
+    /// (component-major: `breakdown[k * cars + car]`); empty otherwise (training)
+    breakdown: Option<Vec<f32>>,
 }
 
 impl Clone for CombinedReward {
@@ -97,6 +100,7 @@ impl Clone for CombinedReward {
             scratch: Vec::new(),
             total: Vec::new(),
             stats: vec![(CompSum::default(), 0); self.parts.len()],
+            breakdown: self.breakdown.as_ref().map(|_| Vec::new()),
         }
     }
 }
@@ -104,11 +108,28 @@ impl Clone for CombinedReward {
 impl CombinedReward {
     /// Components with weights, all using the default shaping (none until `with_team_shaping`)
     pub fn new(parts: Vec<(Box<dyn RewardFn>, f32)>) -> Self {
-        let mut c = Self { parts: Vec::new(), default_shaping: TeamShaping::default(), scratch: Vec::new(), total: Vec::new(), stats: Vec::new() };
+        let mut c = Self { parts: Vec::new(), default_shaping: TeamShaping::default(), scratch: Vec::new(), total: Vec::new(), stats: Vec::new(), breakdown: None };
         for (reward, weight) in parts {
             c = c.with_part(reward, weight, None);
         }
         c
+    }
+
+    /// Keeps each component's contribution to the last computed reward (see `breakdown`), e.g. for
+    /// display. Off by default: training doesn't pay for it.
+    pub fn with_breakdown(mut self) -> Self {
+        self.breakdown = Some(Vec::new());
+        self
+    }
+
+    /// Per component (in order): its name and each car's contribution to the last computed reward,
+    /// weight × its (team-shaped) value. Summed over the components they give the step reward (up
+    /// to f32 rounding: the reward itself is accumulated with fused multiply-adds). Empty without
+    /// `with_breakdown`.
+    pub fn breakdown(&self) -> Vec<(&str, &[f32])> {
+        let Some(b) = &self.breakdown else { return Vec::new() };
+        let cars = if self.parts.is_empty() { 0 } else { b.len() / self.parts.len() };
+        self.parts.iter().enumerate().map(|(k, p)| (p.reward.name(), &b[k * cars..(k + 1) * cars])).collect()
     }
 
     /// Sets the default shaping (for components without their own)
@@ -141,6 +162,10 @@ impl RewardFn for CombinedReward {
         self.total.clear();
         self.total.resize(n, 0.0);
         self.scratch.resize(n, 0.0);
+        if let Some(b) = &mut self.breakdown {
+            b.clear();
+            b.resize(self.parts.len() * n, 0.0);
+        }
         for (k, p) in self.parts.iter_mut().enumerate() {
             self.scratch.fill(0.0);
             p.reward.compute(state, info, &mut self.scratch);
@@ -154,6 +179,11 @@ impl RewardFn for CombinedReward {
             if sh.is_identity() {
                 for (t, &v) in self.total.iter_mut().zip(&self.scratch) {
                     *t = p.weight.mul_add(v, *t);
+                }
+                if let Some(b) = &mut self.breakdown {
+                    for (o, &v) in b[k * n..(k + 1) * n].iter_mut().zip(&self.scratch) {
+                        *o = p.weight * v;
+                    }
                 }
                 continue;
             }
@@ -175,6 +205,9 @@ impl RewardFn for CombinedReward {
                 let shaped = (1.0 - sh.team_spirit).mul_add(scratch[i], sh.team_spirit * own);
                 let shaped = (-sh.opp_scale).mul_add(opp, shaped);
                 self.total[i] = p.weight.mul_add(shaped, self.total[i]);
+                if let Some(b) = &mut self.breakdown {
+                    b[k * n + i] = p.weight * shaped;
+                }
             }
         }
         out.copy_from_slice(&self.total);

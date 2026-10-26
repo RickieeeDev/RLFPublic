@@ -10,3 +10,4 @@ rlf-env.workspace = true
 rlf-ppo.workspace = true
 rocketsim.workspace = true
 rocketsim_vis = "0.3.2"
+toml.workspace = true

@@ -9,7 +9,6 @@ mod tui;
 mod wandb;
 
 use rlf_cuda::Gpu;
-use rlf_env::reward::*;
 use rlf_env::*;
 use rlf_nn::Activation;
 use rlf_ppo::{AdaptiveLr, IterStats, PpoConfig, Trainer};
@@ -47,7 +46,7 @@ struct Config {
     #[serde(default)]
     episodes: Episodes,
     #[serde(default)]
-    rewards: Rewards,
+    rewards: rlf_env::reward_config::RewardConfig,
     #[serde(default)]
     ppo: Ppo,
     #[serde(default)]
@@ -98,77 +97,6 @@ struct Episodes {
 impl Default for Episodes {
     fn default() -> Self {
         Self { timeout_seconds: 300.0, no_touch_seconds: 30.0, kickoff_weight: 1.0, random_weight: 1.0, stagger_startup: false }
-    }
-}
-
-/// One reward's setting: a plain weight (`touch = 10.0`, team shaping from `team_spirit` /
-/// `opp_scale` in [rewards]), or its own shaping as `[weight, team_spirit, opp_scale]`
-/// (`touch = [10.0, 0.3, 0.5]`)
-#[derive(Clone, Copy)]
-struct RewardSpec {
-    weight: f32,
-    shaping: Option<TeamShaping>,
-}
-
-impl RewardSpec {
-    const fn weight(weight: f32) -> Self {
-        Self { weight, shaping: None }
-    }
-}
-
-impl<'de> Deserialize<'de> for RewardSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Weight(f32),
-            Shaped(Vec<f32>),
-        }
-        let msg = "a weight (touch = 10.0) or [weight, team_spirit, opp_scale] (touch = [10.0, 0.3, 0.5])";
-        match Raw::deserialize(d).map_err(|_| serde::de::Error::custom(format!("expected {msg}")))? {
-            Raw::Weight(weight) => Ok(Self::weight(weight)),
-            Raw::Shaped(v) if v.len() == 3 => Ok(Self { weight: v[0], shaping: Some(TeamShaping::new(v[1], v[2])) }),
-            Raw::Shaped(v) => Err(serde::de::Error::custom(format!("got {} numbers, expected {msg}", v.len()))),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Rewards {
-    /// Default team shaping, for rewards given as a plain weight
-    team_spirit: f32,
-    opp_scale: f32,
-    goal: RewardSpec,
-    touch: RewardSpec,
-    touch_height_bonus: f32,
-    vel_to_ball: RewardSpec,
-    ball_to_goal: RewardSpec,
-    face_ball: RewardSpec,
-    speed: RewardSpec,
-    save_boost: RewardSpec,
-    boost_pickup: RewardSpec,
-    demo: RewardSpec,
-    air: RewardSpec,
-}
-
-impl Default for Rewards {
-    fn default() -> Self {
-        Self {
-            team_spirit: 0.0,
-            opp_scale: 1.0,
-            goal: RewardSpec::weight(10.0),
-            touch: RewardSpec::weight(0.5),
-            touch_height_bonus: 0.0,
-            vel_to_ball: RewardSpec::weight(0.05),
-            ball_to_goal: RewardSpec::weight(0.1),
-            face_ball: RewardSpec::weight(0.01),
-            speed: RewardSpec::weight(0.0),
-            save_boost: RewardSpec::weight(0.0),
-            boost_pickup: RewardSpec::weight(0.0),
-            demo: RewardSpec::weight(0.0),
-            air: RewardSpec::weight(0.0),
-        }
     }
 }
 
@@ -243,27 +171,6 @@ fn random_seed() -> u64 {
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1);
-}
-
-fn build_reward(r: &Rewards) -> CombinedReward {
-    let mut parts: Vec<(RewardSpec, Box<dyn RewardFn>)> = Vec::new();
-    let mut add = |spec: RewardSpec, f: Box<dyn RewardFn>| {
-        if spec.weight != 0.0 {
-            parts.push((spec, f));
-        }
-    };
-    add(r.goal, Box::new(GoalReward::default()));
-    add(r.touch, Box::new(TouchBallReward { height_bonus: r.touch_height_bonus }));
-    add(r.vel_to_ball, Box::new(VelocityToBallReward));
-    add(r.ball_to_goal, Box::new(BallToGoalReward));
-    add(r.face_ball, Box::new(FaceBallReward));
-    add(r.speed, Box::new(SpeedReward));
-    add(r.save_boost, Box::new(SaveBoostReward));
-    add(r.boost_pickup, Box::new(BoostPickupReward::default()));
-    add(r.demo, Box::new(DemoReward::default()));
-    add(r.air, Box::new(AirReward));
-    let combined = CombinedReward::new(Vec::new()).with_team_shaping(r.team_spirit, r.opp_scale);
-    parts.into_iter().fold(combined, |c, (spec, f)| c.with_part(f, spec.weight, spec.shaping))
 }
 
 fn parse_activation(s: &str) -> Activation {
@@ -395,7 +302,7 @@ fn main() {
     let components = EnvComponents {
         obs: Arc::new(DefaultObs),
         actions: Arc::new(DiscreteActions::new()),
-        reward: Box::new(build_reward(&cfg.rewards)),
+        reward: Box::new(cfg.rewards.build()),
         terminals: vec![
             Box::new(GoalScored),
             Box::new(Timeout::new((e.timeout_seconds * steps_per_sec).ceil() as u32)),
@@ -462,6 +369,11 @@ fn main() {
         startup.push(format!("new run, checkpoints go to {}", ckpt.display()));
     }
     std::fs::create_dir_all(&ckpt).unwrap_or_else(|e| fail(e));
+    // A copy of the config next to the checkpoint: play shows the rewards with it, and uses its
+    // tick_skip
+    if let Err(e) = std::fs::write(ckpt.join("train_config.toml"), &text) {
+        startup.push(format!("note: could not copy the config into {}: {e}", ckpt.display()));
+    }
     let stop = ckpt.join("STOP");
     let steps_per_iter = trainer.cfg.steps_per_iter * n_agents;
     startup.push(format!("seed {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)"));
@@ -608,21 +520,5 @@ fn main() {
             println!("saved to {} at iteration {} ({} steps), exiting", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32));
             break;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rewards_accept_a_weight_or_weight_with_shaping() {
-        let r: Rewards = toml::from_str("opp_scale = 1.0
-goal = 250
-touch = [10.0, 0.3, 0.5]").unwrap();
-        assert_eq!((r.goal.weight, r.goal.shaping), (250.0, None));
-        assert_eq!((r.touch.weight, r.touch.shaping), (10.0, Some(TeamShaping::new(0.3, 0.5))));
-        let err = toml::from_str::<Rewards>("touch = [10.0, 0.3]").err().expect("two numbers must be rejected").to_string();
-        assert!(err.contains("[weight, team_spirit, opp_scale]"), "{err}");
     }
 }

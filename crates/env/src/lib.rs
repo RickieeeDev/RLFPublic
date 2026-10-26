@@ -7,6 +7,7 @@ pub mod mode;
 pub mod obs;
 pub mod pool;
 pub mod reward;
+pub mod reward_config;
 pub mod setter;
 pub mod state;
 pub mod terminal;

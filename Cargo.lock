@@ -1129,6 +1129,7 @@ dependencies = [
  "rlf-ppo",
  "rocketsim",
  "rocketsim_vis",
+ "toml",
 ]
 
 [[package]]
@@ -1411,6 +1412,8 @@ dependencies = [
  "rayon",
  "rlf-common",
  "rocketsim",
+ "serde",
+ "toml",
 ]
 
 [[package]]

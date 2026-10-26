@@ -369,3 +369,47 @@ fn mode_info_without_an_arena_matches_the_arena() {
         assert_eq!((a.extent, a.floor_z), (b.extent, b.floor_z), "{mode:?}");
     }
 }
+
+/// The per-component breakdown (for display) adds up to the step reward, with and without team
+/// shaping, and costs nothing unless asked for
+#[test]
+fn reward_breakdown_adds_up_to_the_step_reward() {
+    use rlf_env::reward_config::{RewardConfig, RewardSpec};
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    let mut cfg = RewardConfig { opp_scale: 0.0, air: RewardSpec::weight(0.5), boost_pickup: RewardSpec::weight(2.0), ..RewardConfig::default() };
+    cfg.touch = RewardSpec { weight: 5.0, shaping: Some(TeamShaping::new(0.3, 0.5)) };
+    let mut reward = cfg.build().with_breakdown();
+    assert!(cfg.build().breakdown().is_empty());
+
+    let mut arena = Arena::new_with_config(rocketsim::ArenaConfig::new(GameMode::Soccar).with_rng_seed(3));
+    for team in [Team::Blue, Team::Blue, Team::Orange, Team::Orange] {
+        arena.add_car(team, rocketsim::CarBodyConfig::OCTANE);
+    }
+    arena.reset_to_random_kickoff(Some(4));
+    let info = ModeInfo::new(&arena);
+    let mut state = GameState::new(&arena);
+    reward.reset(&state, &info);
+    let actions = DiscreteActions::new();
+    let mut rng = Rng::new(5);
+    let mut out = vec![0.0f32; 4];
+    for _ in 0..200 {
+        for car in 0..4 {
+            arena.set_car_controls(car, actions.parse(rng.below(actions.num_actions() as u64) as u32, &state, car));
+        }
+        for _ in 0..8 {
+            for e in arena.step_tick() {
+                state.record(e);
+            }
+        }
+        state.refresh(&arena);
+        reward.compute(&state, &info, &mut out);
+        state.clear_events();
+        let parts = reward.breakdown();
+        assert_eq!(parts.len(), 7, "goal, touch, vel_to_ball, ball_to_goal, face_ball, boost_pickup, air");
+        for car in 0..4 {
+            let sum: f32 = parts.iter().map(|(_, v)| v[car]).sum();
+            let scale: f32 = parts.iter().map(|(_, v)| v[car].abs()).sum();
+            assert!((sum - out[car]).abs() <= 1e-5 * (1.0 + scale), "car {car}: parts {sum} vs reward {}", out[car]);
+        }
+    }
+}
