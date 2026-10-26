@@ -82,6 +82,11 @@ impl Default for PpoConfig {
     }
 }
 
+/// One iteration's numbers. With overlap on, an iteration trains on the rollout collected during the
+/// previous iteration while collecting the next one, so:
+/// - timing (`iter_secs`, `collect_*`, `train_secs`) is the work done during this iteration;
+/// - everything else (episodes, goals, returns, reward components, losses, explained variance)
+///   describes the rollout trained on in this iteration.
 #[derive(Clone, Debug, Default)]
 pub struct IterStats {
     pub iteration: u64,
@@ -189,8 +194,13 @@ pub struct Collector<E: VecEnv> {
     mean_dev: DeviceBuffer<f32>,
     inv_dev: DeviceBuffer<f32>,
     /// Per-agent xoshiro256++ states (4 × u64 per agent)
-    rng_dev: DeviceBuffer<u32>,
+    pub(crate) rng_dev: DeviceBuffer<u32>,
     episodes: Vec<EpisodeInfo>,
+    /// Truncated episodes of the rollout being collected: their final observations (normalized
+    /// with the statistics of that moment) and rollout index. V(final obs) is computed for all of
+    /// them in one batched pass after collection, instead of a blocking forward per step.
+    boot_obs: Vec<f32>,
+    boot_idx: Vec<usize>,
     gamma: f32,
     gae_lambda: f32,
     normalize_advantages: bool,
@@ -327,7 +337,6 @@ impl<E: VecEnv> Collector<E> {
     /// step `t` of their rollout
     fn finish(&mut self, r: &mut Rollout, t: usize, start: usize, len: usize, slot: usize) {
         let (n, d) = (self.env.num_agents(), self.env.obs_dim());
-        let gamma = self.gamma;
         let end = start + len;
         let t_env = Instant::now();
         if len == n {
@@ -342,20 +351,23 @@ impl<E: VecEnv> Collector<E> {
         if let Some(s) = &mut self.reward_scaler {
             s.scale_range(start, &mut rewards[start..end], |i| term[start + i] != 0 || trunc[start + i] != 0);
         }
-        // Truncated episodes: fold the value of the final state into the last reward
+        // Truncated episodes: remember the final state; γ·V(final state) is added to this step's
+        // reward after collection (see `bootstrap_truncated`)
+        let o = t * n;
         let cut: Vec<usize> = (start..end).filter(|&i| self.buf.truncated[i] != 0).collect();
         if !cut.is_empty() {
             let mut fin = Vec::with_capacity(cut.len() * d);
             for &i in &cut {
                 fin.extend_from_slice(&self.buf.final_obs[i * d..(i + 1) * d]);
             }
-            let v = self.values_of_raw(&fin, cut.len());
-            for (k, &i) in cut.iter().enumerate() {
-                rewards[i] = gamma.mul_add(v[k], rewards[i]);
-            }
+            let first = self.boot_obs.len();
+            self.boot_obs.resize(first + fin.len(), 0.0);
+            let mut dst = std::mem::take(&mut self.boot_obs);
+            self.normalize_into(&fin, &mut dst[first..]);
+            self.boot_obs = dst;
+            self.boot_idx.extend(cut.iter().map(|&i| o + i));
         }
 
-        let o = t * n;
         r.rewards[o + start..o + end].copy_from_slice(&rewards[start..end]);
         self.buf.rewards = rewards;
         for i in start..end {
@@ -364,9 +376,34 @@ impl<E: VecEnv> Collector<E> {
         self.episodes.extend_from_slice(&self.buf.episodes);
     }
 
+    /// Adds γ·V(final obs) to the reward of every truncated step of the rollout, with one batched
+    /// value forward over all of them (same formula as folding it in right away, without blocking
+    /// the collection pipeline)
+    fn bootstrap_truncated(&mut self, r: &mut Rollout) {
+        if self.boot_idx.is_empty() {
+            return;
+        }
+        let d = self.env.obs_dim();
+        let rows = self.boot_idx.len();
+        self.input.ensure(rows * d);
+        self.input.upload(&self.boot_obs);
+        let mut v = vec![0.0f32; rows];
+        let mut start = 0;
+        while start < rows {
+            let m = VALUE_CHUNK.min(rows - start);
+            self.value.mlp.forward_from(self.input.at(start * d), m).download(&mut v[start..start + m]);
+            start += m;
+        }
+        for (&k, &vk) in self.boot_idx.iter().zip(&v) {
+            r.rewards[k] = self.gamma.mul_add(vk, r.rewards[k]);
+        }
+    }
+
     fn collect(&mut self, r: &mut Rollout, g: &mut RolloutGpu) {
         let n = self.env.num_agents();
         self.episodes.clear();
+        self.boot_obs.clear();
+        self.boot_idx.clear();
         self.env_secs = 0.0;
         self.infer_secs = 0.0;
         self.norm_secs = 0.0;
@@ -419,6 +456,7 @@ impl<E: VecEnv> Collector<E> {
             start += rows;
         }
         g.values.download(&mut r.values);
+        self.bootstrap_truncated(r);
         let raw = std::mem::take(&mut self.buf.obs);
         let last = self.values_of_raw(&raw, n);
         self.buf.obs = raw;
@@ -426,6 +464,9 @@ impl<E: VecEnv> Collector<E> {
         if self.normalize_advantages {
             r.normalize_advantages();
         }
+        // This rollout's own episodes and reward parts travel with it
+        r.episodes = std::mem::take(&mut self.episodes);
+        r.reward_components = self.env.reward_stats();
         // The learner (another thread's stream) reads `g` next: finish everything queued here
         self.gpu.sync();
     }
@@ -459,7 +500,7 @@ pub struct Learner {
     pub policy: Net,
     pub value: Net,
     cfg: PpoConfig,
-    rng: Rng,
+    pub(crate) rng: Rng,
     order: Vec<u32>,
     dev: LearnerBuffers,
 }
@@ -571,7 +612,7 @@ pub struct Trainer<E: VecEnv> {
     /// Collected, not yet trained on
     ready: Option<(Rollout, RolloutGpu)>,
     spare: Option<(Rollout, RolloutGpu)>,
-    rng: Rng,
+    pub(crate) rng: Rng,
 }
 
 impl<E: VecEnv + Send> Trainer<E> {
@@ -612,6 +653,8 @@ impl<E: VecEnv + Send> Trainer<E> {
             inv_dev: DeviceBuffer::zeros(gpu, d),
             rng_dev: DeviceBuffer::from_slice(gpu, &rng_words),
             episodes: Vec::new(),
+            boot_obs: Vec::new(),
+            boot_idx: Vec::new(),
             gamma: cfg.gamma,
             gae_lambda: cfg.gae_lambda,
             normalize_advantages: cfg.normalize_advantages,
@@ -676,7 +719,6 @@ impl<E: VecEnv + Send> Trainer<E> {
             self.ready = Some((r, g));
         }
         let current = self.ready.take().unwrap();
-        let episodes_of_current = std::mem::take(&mut self.collector.episodes);
 
         if self.cfg.overlap {
             let (mut nr, mut ng) = self.spare.take().unwrap_or_else(|| self.new_rollout());
@@ -725,8 +767,9 @@ impl<E: VecEnv + Send> Trainer<E> {
         stats.iteration = self.iteration;
         stats.total_steps = self.total_steps;
         stats.iter_secs = t0.elapsed().as_secs_f32();
-        Self::episode_stats(&episodes_of_current, &mut stats);
-        stats.reward_components = self.collector.env.reward_stats();
+        let current = self.spare.as_ref().expect("the rollout just trained on");
+        Self::episode_stats(&current.0.episodes, &mut stats);
+        stats.reward_components = current.0.reward_components.clone();
         stats.notes = std::mem::take(&mut self.collector.notes);
         stats
     }
@@ -772,5 +815,41 @@ impl<E: VecEnv + Send> Trainer<E> {
                 (if greedy { crate::dist::argmax(&lp) } else { sample(&lp, &mut self.rng) }) as u32
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cartpole::CartPole;
+
+    /// The deferred bootstrap adds exactly γ·V(final obs) to every truncated step's reward, with V
+    /// from an independent CPU forward of the same value network
+    #[test]
+    fn deferred_bootstrap_adds_value_of_final_state() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        // Episodes of 10 steps, so most of them end by truncation; unscaled rewards (always 1)
+        let mut env = CartPole::new(32, 3);
+        env.max_steps = 10;
+        let cfg = PpoConfig { steps_per_iter: 64, scale_rewards: false, overlap: false, policy_hidden: vec![32], value_hidden: vec![32], ..PpoConfig::default() };
+        let mut t = Trainer::new(env, cfg, &gpu);
+        let (mut r, mut g) = t.spare.take().unwrap();
+        t.collector.collect(&mut r, &mut g);
+        let (idx, obs) = (t.collector.boot_idx.clone(), t.collector.boot_obs.clone());
+        assert!(idx.len() > 50, "expected many truncations, got {}", idx.len());
+
+        let value = t.learner.value.to_cpu();
+        let mut ws = rlf_nn::Workspace::default();
+        let v = value.forward(&obs, idx.len(), &mut ws).to_vec();
+        let gamma = t.cfg.gamma;
+        for (k, (&i, &vi)) in idx.iter().zip(&v).enumerate() {
+            let want = gamma.mul_add(vi, 1.0);
+            let got = r.rewards[i];
+            assert!((got - want).abs() <= 1e-5 * (1.0 + want.abs()), "truncation {k} (rollout index {i}): reward {got}, want {want}");
+            assert_eq!(r.dones[i], 1, "a truncated step must end its episode");
+        }
     }
 }

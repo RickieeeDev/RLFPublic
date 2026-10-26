@@ -23,9 +23,14 @@ impl Rng {
         Self { s }
     }
 
-    /// The raw generator state (e.g. to continue the same stream on a GPU)
+    /// The raw generator state (e.g. to continue the same stream on a GPU or after a resume)
     pub fn state(&self) -> [u64; 4] {
         self.s
+    }
+
+    /// Continues a stream from a state returned by `state`
+    pub fn from_state(s: [u64; 4]) -> Self {
+        Self { s }
     }
 
     /// Independent stream derived from this seed, e.g. one per worker thread.

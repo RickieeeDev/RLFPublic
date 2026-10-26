@@ -6,6 +6,12 @@ edition.workspace = true
 [dependencies]
 rlf-common.workspace = true
 rlf-nn.workspace = true
-rlf-cuda.workspace = true
+rlf-cuda = { workspace = true, optional = true }
 rlf-env.workspace = true
 rayon.workspace = true
+
+[features]
+# The trainer (GPU networks, CUDA kernels). Without it the crate is CPU-only: checkpoint loading
+# (load_policy), action distributions, normalization, rollout math. `play` uses that part.
+default = ["gpu"]
+gpu = ["dep:rlf-cuda"]

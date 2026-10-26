@@ -39,7 +39,7 @@ demo = 0.0
 air = 0.15
 
 [ppo]
-steps_per_iter = 25       # per agent: 4096 agents x 32 = ~131k steps per iteration
+steps_per_iter = 25       # per agent: 4096 agents x 25 = 102,400 steps per iteration
 epochs = 2
 minibatch_size = 25600    # 4 updates per epoch
 gamma = 0.99

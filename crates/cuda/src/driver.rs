@@ -118,7 +118,7 @@ macro_rules! kernels {
 }
 
 kernels!(
-    gemm_nt, gemm_nn, gemm_tn, gemm_tt, gemm_nt_w, gemm_nn_w, gemm_tn_w, gemm_tt_w, gemm_reduce, act_backward, adam_step, scale, col_sums_partial, col_sums_final, sumsq_partial, gather_rows,
+    gemm_nt, gemm_nn, gemm_tn, gemm_tt, gemm_nt_w, gemm_nn_w, gemm_tn_w, gemm_tt_w, gemm_nt_x, gemm_nn_x, gemm_tn_x, gemm_tt_x, gemm_reduce, act_backward, adam_step, scale, col_sums_partial, col_sums_final, sumsq_partial, gather_rows,
     ppo_policy_loss, ppo_value_loss, normalize_obs, sample_actions, reduce_block_stats, norm_clip_ctl, adam_step_ctl,
 );
 
@@ -228,6 +228,12 @@ impl Gpu {
             let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Arc::new_cyclic(|me| Self { device, ctx, id, streams: Mutex::new(Vec::new()), me: me.clone(), module, k, name, sm_count: sm as u32 }))
         }
+    }
+
+    /// This thread's stream as a raw handle (context made current), for queueing work from other
+    /// CUDA libraries in order with ours
+    pub fn raw_stream(&self) -> *mut c_void {
+        self.stream()
     }
 
     /// Makes the context current on this thread and returns this thread's stream
@@ -343,7 +349,9 @@ pub struct DeviceBuffer<T: Copy> {
 }
 
 impl<T: Copy> DeviceBuffer<T> {
-    /// Zero-initialized
+    /// Zero-initialized. The zeroing is complete when this returns, so the buffer may be used
+    /// from any thread's stream right away (buffers are often created on one thread and then
+    /// written by another, e.g. rollouts created by the trainer and filled by the collector).
     pub fn zeros(gpu: &Arc<Gpu>, len: usize) -> Self {
         assert_eq!(std::mem::size_of::<T>(), 4, "DeviceBuffer only holds 4-byte values");
         let stream = gpu.stream();
@@ -352,6 +360,8 @@ impl<T: Copy> DeviceBuffer<T> {
             // SAFETY: valid out-pointer, nonzero size
             must(unsafe { cuMemAlloc_v2(&mut ptr, len * 4) }, "cuMemAlloc");
             must(unsafe { cuMemsetD32Async(ptr, 0, len, stream) }, "cuMemsetD32Async");
+            // Allocation is rare (setup, `ensure` growth), so this wait costs nothing in steady state
+            must(unsafe { cuStreamSynchronize(stream) }, "cuStreamSynchronize");
         }
         Self { gpu: gpu.clone(), ptr, len, _t: PhantomData }
     }

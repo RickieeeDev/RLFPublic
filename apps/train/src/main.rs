@@ -434,9 +434,10 @@ fn main() {
     let mut trainer = Trainer::new(pool, ppo, &gpu);
     let ckpt = PathBuf::from(&cfg.checkpoint_dir);
     let mut startup = Vec::new();
-    if cfg.resume && ckpt.join("state.bin").exists() {
-        trainer.load(&ckpt).unwrap_or_else(|e| fail(format!("resuming from {}: {e}", ckpt.display())));
+    if cfg.resume && rlf_ppo::checkpoint::has_checkpoint(&ckpt) {
+        let notes = trainer.load(&ckpt).unwrap_or_else(|e| fail(format!("resuming from {}: {e}", ckpt.display())));
         startup.push(format!("resumed {} at iteration {} ({} steps)", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32)));
+        startup.extend(notes.into_iter().map(|n| format!("note: {n}")));
     } else {
         startup.push(format!("new run, checkpoints go to {}", ckpt.display()));
     }
@@ -482,6 +483,9 @@ fn main() {
         for l in startup {
             ui.log(l);
         }
+        if trainer.cfg.overlap {
+            ui.log("speeds = work done this iteration; games, rewards and learning = the rollout trained on (collected the iteration before)".to_string());
+        }
     } else {
         println!("rlf training ({path})");
         println!("  gpu       {}", gpu.name);
@@ -494,6 +498,9 @@ fn main() {
         println!("  output    {} (create a file named STOP there to save and exit)", ckpt.display());
         println!("  columns   ep len = mean episode length (game time), goals = blue-orange, blue = blue team mean return,");
         println!("            kl / clip = policy change per update, v loss / expl = value loss and explained variance");
+        if trainer.cfg.overlap {
+            println!("            speeds = work done this iteration; games, rewards and losses = the rollout trained on (collected the iteration before)");
+        }
     }
 
     let started = std::time::Instant::now();

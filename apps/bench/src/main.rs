@@ -5,6 +5,8 @@
 //!   bench nn  [--batch N] [--seconds S] [--threads N]
 //!   bench gpu [--batch N] [--seconds S]
 //!   bench env [--mode M] [--team-size N] [--arenas N] [--seconds S] [--threads N] [--meshes DIR]
+//!   bench tensor [--m N] [--n N] [--k N] [--reps N]
+//!   bench cublas [--rows N] [--width N] [--depth N] [--obs N] [--actions N] [--reps N]
 
 use rayon::prelude::*;
 use rlf_common::Rng;
@@ -478,6 +480,196 @@ fn bench_kernels(args: &Args) {
     println!("  total              {total_ms:.3} ms  {:.2} TFLOP/s", total_flop / total_ms / 1e9);
 }
 
+/// Our GEMM against cuBLAS SGEMM (plain f32, no tensor cores) at the shapes of one PPO minibatch
+/// update: speed per shape, and the error of each against a near-exact reference (FMA-exact
+/// products summed in a double-word accumulator) on sampled output entries. cuBLAS runs on our
+/// stream, so both are timed the same way. Bias and activation are off for both (cuBLAS has
+/// neither), so this compares the matrix multiply alone.
+fn bench_cublas(args: &Args) {
+    use cudarc::cublas::sys::{self as cb, cublasOperation_t::{CUBLAS_OP_N as N, CUBLAS_OP_T as T}};
+    use rlf_common::CompSum;
+    use rlf_cuda::ops::{self, Layout, Scratch};
+    use rlf_cuda::{DeviceBuffer, Gpu};
+
+    let rows: usize = args.get("rows", 25600);
+    let width: usize = args.get("width", 1024);
+    let depth: usize = args.get("depth", 4);
+    let (obs, acts): (usize, usize) = (args.get("obs", 360), args.get("actions", 90));
+    let reps: usize = args.get("reps", 30);
+    let g = Gpu::new(0).expect("CUDA GPU");
+    let mut s = Scratch::new(&g);
+    let mut rng = Rng::new(1);
+
+    let mut handle: cb::cublasHandle_t = std::ptr::null_mut();
+    // SAFETY: valid out-pointer; the primary context (shared with cuBLAS) is current after raw_stream
+    unsafe {
+        let stream = g.raw_stream();
+        let st = cb::cublasCreate_v2(&mut handle);
+        if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            eprintln!("cuBLAS not available ({st:?}): is the CUDA toolkit's bin folder on PATH?");
+            std::process::exit(1);
+        }
+        assert_eq!(cb::cublasSetStream_v2(handle, stream as cb::cudaStream_t), cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS);
+        // Plain f32 FMA math: no TF32 tensor cores
+        assert_eq!(cb::cublasSetMathMode(handle, cb::cublasMath_t::CUBLAS_PEDANTIC_MATH), cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS);
+    }
+
+    // (name, layout, m, n, k, times per update over both networks)
+    let w = width;
+    let mut shapes = vec![
+        ("fwd  first", Layout::Nt, rows, w, obs, 2),
+        ("fwd  hidden", Layout::Nt, rows, w, w, 2 * (depth - 1)),
+        ("fwd  policy out", Layout::Nt, rows, acts, w, 1),
+        ("dX   hidden", Layout::Nn, rows, w, w, 2 * (depth - 1)),
+        ("dX   policy out", Layout::Nn, rows, w, acts, 1),
+        ("dW   first", Layout::Tn, w, obs, rows, 2),
+        ("dW   hidden", Layout::Tn, w, w, rows, 2 * (depth - 1)),
+        ("dW   policy out", Layout::Tn, acts, w, rows, 1),
+    ];
+    shapes.retain(|sh| sh.5 > 0);
+    println!("our GEMM vs cuBLAS SGEMM (f32, no tensor cores) on {}: {rows} rows, hidden {depth}x{width}, obs {obs}, {acts} actions", g.name);
+    println!("  error = worst |C - exact| / sum|a*b| over 256 sampled entries, in units of f32 rounding (2^-24)");
+    println!("  {:<16} {:<3} {:>18}  {:>9} {:>9} {:>7}  {:>9} {:>9}", "shape", "", "m x n x k", "ours ms", "cuBLAS ms", "ratio", "ours err", "cuBLAS err");
+
+    let (mut ours_total, mut theirs_total) = (0.0f32, 0.0f32);
+    for (name, layout, m, n, k, count) in shapes {
+        let a_host: Vec<f32> = (0..m * k).map(|_| rng.range_f32(-1.0, 1.0)).collect();
+        let b_host: Vec<f32> = (0..n * k).map(|_| rng.range_f32(-1.0, 1.0)).collect();
+        let a = DeviceBuffer::from_slice(&g, &a_host);
+        let b = DeviceBuffer::from_slice(&g, &b_host);
+        let c_ours = DeviceBuffer::<f32>::zeros(&g, m * n);
+        let c_blas = DeviceBuffer::<f32>::zeros(&g, m * n);
+
+        // Row-major C (m x n) is column-major C^T (n x m) = op(B)^T . op(A)^T
+        let (ta, tb, lda, ldb) = match layout {
+            Layout::Nt => (T, N, k, k),
+            Layout::Nn => (N, N, n, k),
+            Layout::Tn => (N, T, n, m),
+            Layout::Tt => (T, T, k, m),
+        };
+        let (one, zero) = (1.0f32, 0.0f32);
+        let blas = || {
+            // SAFETY: buffers hold the sizes the layout implies; handle and stream are valid
+            let st = unsafe {
+                cb::cublasSgemm_v2(handle, ta, tb, n as i32, m as i32, k as i32, &one, b.ptr() as *const f32, lda as i32, a.ptr() as *const f32, ldb as i32, &zero, c_blas.ptr() as *mut f32, n as i32)
+            };
+            assert_eq!(st, cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS);
+        };
+        let ours = |s: &mut Scratch| ops::gemm(&g, s, layout, m, n, k, a.ptr(), b.ptr(), c_ours.ptr(), None, false, Activation::Identity);
+
+        let time = |f: &mut dyn FnMut()| {
+            for _ in 0..3 {
+                f();
+            }
+            g.sync();
+            let t = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            g.sync();
+            t.elapsed().as_secs_f32() * 1e3 / reps as f32
+        };
+        let ms_ours = time(&mut || ours(&mut s));
+        let ms_blas = time(&mut || blas());
+
+        let (mut co, mut cbl) = (vec![0.0f32; m * n], vec![0.0f32; m * n]);
+        c_ours.download(&mut co);
+        c_blas.download(&mut cbl);
+        let a_at = |i: usize, p: usize| if matches!(layout, Layout::Tn | Layout::Tt) { a_host[p * m + i] } else { a_host[i * k + p] };
+        let b_at = |p: usize, j: usize| if matches!(layout, Layout::Nt | Layout::Tt) { b_host[j * k + p] } else { b_host[p * n + j] };
+        let (mut err_ours, mut err_blas) = (0.0f32, 0.0f32);
+        for _ in 0..256 {
+            let (i, j) = (rng.below(m as u64) as usize, rng.below(n as u64) as usize);
+            let (mut exact, mut scale) = (CompSum::default(), CompSum::default());
+            for p in 0..k {
+                let (x, y) = (a_at(i, p), b_at(p, j));
+                let prod = x * y;
+                exact.add(prod);
+                exact.add(x.mul_add(y, -prod));
+                scale.add(prod.abs());
+            }
+            let unit = scale.value() * f32::EPSILON * 0.5;
+            err_ours = err_ours.max((co[i * n + j] - exact.value()).abs() / unit);
+            err_blas = err_blas.max((cbl[i * n + j] - exact.value()).abs() / unit);
+        }
+
+        ours_total += ms_ours * count as f32;
+        theirs_total += ms_blas * count as f32;
+        let ord = |l: Layout| format!("{l:?}");
+        println!(
+            "  {name:<16} {:<3} {:>18}  {ms_ours:>9.3} {ms_blas:>9.3} {:>6.2}x  {err_ours:>9.2} {err_blas:>9.2}",
+            ord(layout),
+            format!("{m}x{n}x{k}"),
+            ms_ours / ms_blas
+        );
+    }
+    println!("  one minibatch update (both networks, GEMMs only): ours {ours_total:.2} ms, cuBLAS {theirs_total:.2} ms ({:.2}x)", ours_total / theirs_total);
+    // SAFETY: created above; nothing queued on it is still running after the last sync
+    unsafe { cb::cublasDestroy_v2(handle) };
+}
+
+/// Tensor-core throughput through cuBLAS at one GEMM shape: int8 inputs with exact int32
+/// accumulation (the building block of error-free split schemes), and TF32 for reference. Only
+/// speed: the inputs are random bits.
+fn bench_tensor(args: &Args) {
+    use cudarc::cublas::sys::{self as cb, cublasOperation_t::{CUBLAS_OP_N as N, CUBLAS_OP_T as T}};
+    use rlf_cuda::{DeviceBuffer, Gpu};
+    let (m, n, k): (usize, usize, usize) = (args.get("m", 25600), args.get("n", 1024), args.get("k", 1024));
+    let reps: usize = args.get("reps", 30);
+    let g = Gpu::new(0).expect("CUDA GPU");
+    let mut rng = Rng::new(3);
+    let mut handle: cb::cublasHandle_t = std::ptr::null_mut();
+    // SAFETY: valid out-pointer; the shared primary context is current after raw_stream
+    unsafe {
+        let stream = g.raw_stream();
+        assert_eq!(cb::cublasCreate_v2(&mut handle), cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(cb::cublasSetStream_v2(handle, stream as cb::cudaStream_t), cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS);
+    }
+    let words = |len: usize, rng: &mut Rng| -> Vec<u32> { (0..len).map(|_| rng.next_u64() as u32 & 0x3f3f_3f3f).collect() };
+    // Int8 operands (4 per word), int32 output
+    let a8 = DeviceBuffer::from_slice(&g, &words(m * k / 4, &mut rng));
+    let b8 = DeviceBuffer::from_slice(&g, &words(n * k / 4, &mut rng));
+    let c32 = DeviceBuffer::<u32>::zeros(&g, m * n);
+    let af = DeviceBuffer::from_slice(&g, &(0..m * k).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+    let bf = DeviceBuffer::from_slice(&g, &(0..n * k).map(|_| rng.range_f32(-1.0, 1.0)).collect::<Vec<f32>>());
+    let cf = DeviceBuffer::<f32>::zeros(&g, m * n);
+    let time = |f: &mut dyn FnMut() -> cb::cublasStatus_t| -> Option<f32> {
+        if f() != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return None;
+        }
+        g.sync();
+        let t = Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        g.sync();
+        Some(t.elapsed().as_secs_f32() * 1e3 / reps as f32)
+    };
+    let ops = 2.0 * (m * n * k) as f32;
+    let report = |name: &str, ms: Option<f32>| match ms {
+        Some(ms) => println!("  {name:<34} {ms:>7.3} ms  {:>7.1} T(FL)OP/s", ops / ms / 1e9),
+        None => println!("  {name:<34} not supported"),
+    };
+    println!("tensor cores via cuBLAS on {}: C ({m} x {n}) = A ({m} x {k}) . B^T", g.name);
+    let (one_i, zero_i) = (1i32, 0i32);
+    let (one_f, zero_f) = (1.0f32, 0.0f32);
+    // Column-major view: C^T (n x m) = B (n x k) . A^T, both operands k-contiguous ("TN")
+    report("int8 x int8 -> int32 (exact)", time(&mut || unsafe {
+        cb::cublasGemmEx(handle, T, N, n as i32, m as i32, k as i32, &one_i as *const i32 as *const _, b8.ptr() as *const _, cb::cudaDataType::CUDA_R_8I, k as i32,
+            a8.ptr() as *const _, cb::cudaDataType::CUDA_R_8I, k as i32, &zero_i as *const i32 as *const _, c32.ptr() as *mut _, cb::cudaDataType::CUDA_R_32I, n as i32,
+            cb::cublasComputeType_t::CUBLAS_COMPUTE_32I, cb::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT)
+    }));
+    for (name, ct) in [("f32 via TF32 tensor cores", cb::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32), ("f32 plain (CUDA cores)", cb::cublasComputeType_t::CUBLAS_COMPUTE_32F_PEDANTIC)] {
+        report(name, time(&mut || unsafe {
+            cb::cublasGemmEx(handle, T, N, n as i32, m as i32, k as i32, &one_f as *const f32 as *const _, bf.ptr() as *const _, cb::cudaDataType::CUDA_R_32F, k as i32,
+                af.ptr() as *const _, cb::cudaDataType::CUDA_R_32F, k as i32, &zero_f as *const f32 as *const _, cf.ptr() as *mut _, cb::cudaDataType::CUDA_R_32F, n as i32,
+                ct, cb::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT)
+        }));
+    }
+    // SAFETY: created above; everything queued on it has finished after the last sync
+    unsafe { cb::cublasDestroy_v2(handle) };
+}
+
 /// Replays one PPO minibatch update (policy + value) kernel by kernel and times each kind of
 /// work, with a sync after every kernel. The total without syncs is measured too.
 fn bench_learner(args: &Args) {
@@ -643,6 +835,8 @@ fn main() {
         "contention" => bench_contention(&args),
         "kernels" => bench_kernels(&args),
         "learner" => bench_learner(&args),
+        "cublas" => bench_cublas(&args),
+        "tensor" => bench_tensor(&args),
         _ => {
             eprintln!("unknown command {cmd}");
             std::process::exit(2);

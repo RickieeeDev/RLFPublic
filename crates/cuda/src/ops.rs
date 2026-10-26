@@ -10,9 +10,10 @@ const BM: usize = 128;
 const BN_NARROW: usize = 64;
 const BN_WIDE: usize = 128;
 const THREADS: u32 = 256;
-/// k-split chunks are multiples of the kernels' flush length, so splitting never changes where
-/// the f32 partial sums are folded into the double word within a chunk
+/// Shortest k range per block worth splitting into (k-split decisions)
 const KC: usize = 128;
+/// k step of the GEMM kernels' tiles (block k ranges are multiples of it)
+const BK: usize = 16;
 /// Shortest k for which a GEMM is split over k at all
 const MIN_K_TO_SPLIT: usize = 4096;
 /// Longest k range one GEMM block covers when the k-split path is taken. Measured on an RTX 5070 Ti
@@ -84,6 +85,17 @@ fn splits_for(gpu: &Gpu, m: usize, n: usize, k: usize, bn: usize) -> usize {
     for_occupancy.max(for_latency).min(k / (2 * KC)).max(1)
 }
 
+/// Chunk length of the kernels' two-level sums for a block covering `k_block` products: the
+/// smallest power of two >= 16 (the tile k step) with kc^2 >= k_block. The error bound,
+/// (kc + k_block / kc) roundings, is then at most ~2 sqrt(k_block): 126 at the 4096 cap
+fn fold_len(k_block: usize) -> usize {
+    let mut kc = BK;
+    while kc * kc < k_block {
+        kc *= 2;
+    }
+    kc
+}
+
 /// Extra work fused into a GEMM's final step
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Epilogue {
@@ -95,20 +107,31 @@ pub struct Epilogue {
     pub col_sums: Option<(DevPtr, bool)>,
 }
 
-/// Which tile width to use, measured per layout on an RTX 5070 Ti over 25.6k-row training GEMMs:
-/// wide tiles win for weight gradients (Tn: -8..-9% at 1024 x 1024 / 1024 x 360) and for the widest
-/// forward layers (Nt at n >= 1024: -3%), and lose for input gradients (Nn: +7%) and for 90- and
-/// 512-wide layers. RLF_GEMM_WIDE=0/1 forces one (for benchmarks and tests).
-fn use_wide(layout: Layout, n: usize) -> bool {
+/// Which tile to use, measured on an RTX 5070 Ti over full 25.6k-row PPO minibatch updates (4 x
+/// 1024 hidden, 360 inputs, 90 actions; bench learner). Since the kernels need one register per
+/// output (no double-word accumulators), narrow tiles no longer spill and are as fast as or faster
+/// than the bigger ones for weight and input gradients; 8 x 8 wins for forward layers with long k
+/// (Nt hidden -3..-6%, policy output -10%). RLF_GEMM_WIDE=0/1/2 forces narrow / wide / 8 x 8
+/// (for benchmarks and tests).
+fn tile_for(layout: Layout, _n: usize, k: usize) -> Tile {
     match std::env::var("RLF_GEMM_WIDE").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
+        Ok("0") => Tile::Narrow,
+        Ok("1") => Tile::Wide,
+        Ok("2") => Tile::Big,
         _ => match layout {
-            Layout::Tn | Layout::Tt => n >= 128,
-            Layout::Nt => n >= 1024,
-            Layout::Nn => false,
+            Layout::Nt if k >= 512 => Tile::Big,
+            _ => Tile::Narrow,
         },
     }
+}
+
+/// GEMM block shapes: 128 x 64 with 8 x 4 outputs per thread, 128 x 128 with 8 x 4 (512 threads),
+/// 128 x 128 with 8 x 8 (256 threads)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tile {
+    Narrow,
+    Wide,
+    Big,
 }
 
 /// C = A' · B' (see `Layout`), then + bias (length n), + old C if `accumulate`, then `act`.
@@ -140,20 +163,31 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         }
         None => (0, 0, 0.0),
     };
-    let wide = use_wide(layout, n);
-    let (bn, threads) = if wide { (BN_WIDE, 512) } else { (BN_NARROW, THREADS) };
+    let tile = tile_for(layout, n, k);
+    let (bn, threads) = match tile {
+        Tile::Narrow => (BN_NARROW, THREADS),
+        Tile::Wide => (BN_WIDE, 512),
+        Tile::Big => (BN_WIDE, THREADS),
+    };
     let splits = splits_for(gpu, m, n, k, bn);
-    let k_chunk = if splits == 1 { k.max(1) } else { k.div_ceil(splits).div_ceil(KC) * KC };
+    // Block k ranges stay <= MAX_K_PER_BLOCK, which bounds the blocked-sum error (see fold_len)
+    let splits = splits.max(k.div_ceil(MAX_K_PER_BLOCK));
+    let k_chunk = if splits == 1 { k.max(1) } else { k.div_ceil(splits).div_ceil(BK) * BK };
     let splits = k.div_ceil(k_chunk).max(1);
-    let f = match (layout, wide) {
-        (Layout::Nt, false) => gpu.k.gemm_nt,
-        (Layout::Nn, false) => gpu.k.gemm_nn,
-        (Layout::Tn, false) => gpu.k.gemm_tn,
-        (Layout::Tt, false) => gpu.k.gemm_tt,
-        (Layout::Nt, true) => gpu.k.gemm_nt_w,
-        (Layout::Nn, true) => gpu.k.gemm_nn_w,
-        (Layout::Tn, true) => gpu.k.gemm_tn_w,
-        (Layout::Tt, true) => gpu.k.gemm_tt_w,
+    let kc = fold_len(k_chunk.min(k));
+    let f = match (layout, tile) {
+        (Layout::Nt, Tile::Narrow) => gpu.k.gemm_nt,
+        (Layout::Nn, Tile::Narrow) => gpu.k.gemm_nn,
+        (Layout::Tn, Tile::Narrow) => gpu.k.gemm_tn,
+        (Layout::Tt, Tile::Narrow) => gpu.k.gemm_tt,
+        (Layout::Nt, Tile::Wide) => gpu.k.gemm_nt_w,
+        (Layout::Nn, Tile::Wide) => gpu.k.gemm_nn_w,
+        (Layout::Tn, Tile::Wide) => gpu.k.gemm_tn_w,
+        (Layout::Tt, Tile::Wide) => gpu.k.gemm_tt_w,
+        (Layout::Nt, Tile::Big) => gpu.k.gemm_nt_x,
+        (Layout::Nn, Tile::Big) => gpu.k.gemm_nn_x,
+        (Layout::Tn, Tile::Big) => gpu.k.gemm_tn_x,
+        (Layout::Tt, Tile::Big) => gpu.k.gemm_tt_x,
     };
     let row_blocks = m.div_ceil(BM);
     let grid = (n.div_ceil(bn) as u32, row_blocks as u32, splits as u32);
@@ -180,7 +214,7 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         gpu.launch(f, grid, threads, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(bias),
             Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::I(k_chunk as i32), Arg::P(0), Arg::P(0), Arg::I(va), Arg::I(vb),
-            Arg::P(gy), Arg::I(gcode), Arg::F(gp), Arg::P(ch), Arg::P(cl),
+            Arg::P(gy), Arg::I(gcode), Arg::F(gp), Arg::P(ch), Arg::P(cl), Arg::I(kc as i32),
         ]);
         if let Some((out, acc)) = ep.col_sums {
             gpu.launch(gpu.k.col_sums_final, (n.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[
@@ -193,7 +227,7 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         gpu.launch(f, grid, threads, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(0),
             Arg::I(0), Arg::I(0), Arg::F(0.0), Arg::I(k_chunk as i32), Arg::P(ph), Arg::P(pl), Arg::I(va), Arg::I(vb),
-            Arg::P(0), Arg::I(0), Arg::F(0.0), Arg::P(0), Arg::P(0),
+            Arg::P(0), Arg::I(0), Arg::F(0.0), Arg::P(0), Arg::P(0), Arg::I(kc as i32),
         ]);
         gpu.launch(gpu.k.gemm_reduce, grid_1d(gpu, m * n), THREADS, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(splits as i32), Arg::P(ph), Arg::P(pl), Arg::P(c), Arg::P(bias),

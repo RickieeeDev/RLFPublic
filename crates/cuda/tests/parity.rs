@@ -234,14 +234,14 @@ fn short_lived_threads_release_their_streams() {
     assert_eq!(b.to_vec(), data);
 }
 
-/// Both tile widths (forced), all layouts, edge sizes, against the f64 reference
+/// All three tile shapes (forced), all layouts, edge sizes, against the f64 reference
 #[test]
 fn gemm_narrow_and_wide_tiles_match_f64_reference() {
     let Some(g) = gpu() else { return };
     let mut s = Scratch::new(&g);
     let mut rng = Rng::new(21);
     // Env vars are process-wide: this test sets them for itself only, and resets them
-    for wide in ["0", "1"] {
+    for wide in ["0", "1", "2"] {
         unsafe { std::env::set_var("RLF_GEMM_WIDE", wide) };
         for layout in [Layout::Nt, Layout::Nn, Layout::Tn, Layout::Tt] {
             for &(m, n, k) in &[(1, 1, 1), (129, 127, 33), (128, 128, 16), (200, 260, 300), (64, 130, 9000), (300, 90, 513)] {

@@ -11,7 +11,7 @@
 use rlf_common::Rng;
 use rlf_env::{ActionParser, DefaultObs, DiscreteActions, GameState, ModeInfo, ObsBuilder, init_meshes, parse_mode};
 use rlf_nn::Workspace;
-use rlf_ppo::checkpoint::{Policy, load_policy};
+use rlf_ppo::checkpoint::{Policy, change_marker, load_policy};
 use rlf_ppo::dist::{argmax, log_softmax, sample};
 use rocketsim::{Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team, Vec3A};
 use rocketsim_vis::ArenaVisExt;
@@ -109,8 +109,10 @@ impl Args {
     }
 }
 
+/// Changes with every checkpoint save: the `latest` pointer (written after a complete snapshot),
+/// or policy.mlp for checkpoints from before snapshots
 fn modified(dir: &Path) -> Option<SystemTime> {
-    std::fs::metadata(dir.join("policy.mlp")).and_then(|m| m.modified()).ok()
+    std::fs::metadata(change_marker(dir)).and_then(|m| m.modified()).ok()
 }
 
 fn load(dir: &Path) -> Policy {
@@ -303,8 +305,8 @@ fn main() {
             last_check = Instant::now();
             let m = modified(&args.dir);
             if m.is_some() && m != last_mod {
-                // The trainer writes each file atomically, but policy.mlp and state.bin are
-                // separate files: on a half-finished save, keep the old policy and retry next time
+                // `latest` only ever names a complete snapshot; an old-style checkpoint can still be
+                // mid-save, in which case the old policy is kept and the load retried next time
                 match load_policy(&args.dir) {
                     Ok(p) if p.mlp.in_dim() == obs.obs_dim() && p.mlp.out_dim() == actions.num_actions() => {
                         policy = p;

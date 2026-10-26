@@ -10,3 +10,5 @@ rlf-env.workspace = true
 rlf-cuda.workspace = true
 rocketsim.workspace = true
 rayon.workspace = true
+# Only for `bench cublas` (reference speed); loads cuBLAS at runtime, nothing else uses it
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "cublas", "cuda-12080", "dynamic-loading"] }

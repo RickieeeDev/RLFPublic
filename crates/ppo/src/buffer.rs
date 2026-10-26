@@ -1,6 +1,7 @@
 //! Rollout storage and generalized advantage estimation.
 
 use rlf_common::CompSum;
+use rlf_env::EpisodeInfo;
 
 /// The host side of a rollout: T steps × N agents, step-major ([t][agent]). Observations,
 /// actions and log-probabilities stay on the GPU (see `trainer::RolloutGpu`); the host keeps what
@@ -15,12 +16,26 @@ pub struct Rollout {
     pub dones: Vec<u8>,
     pub advantages: Vec<f32>,
     pub returns: Vec<f32>,
+    /// Episodes that ended while this rollout was collected
+    pub episodes: Vec<EpisodeInfo>,
+    /// Mean raw value of each reward component over this rollout's steps
+    pub reward_components: Vec<(String, f32)>,
 }
 
 impl Rollout {
     pub fn new(steps: usize, agents: usize) -> Self {
         let n = steps * agents;
-        Self { steps, agents, values: vec![0.0; n], rewards: vec![0.0; n], dones: vec![0; n], advantages: vec![0.0; n], returns: vec![0.0; n] }
+        Self {
+            steps,
+            agents,
+            values: vec![0.0; n],
+            rewards: vec![0.0; n],
+            dones: vec![0; n],
+            advantages: vec![0.0; n],
+            returns: vec![0.0; n],
+            episodes: Vec::new(),
+            reward_components: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {

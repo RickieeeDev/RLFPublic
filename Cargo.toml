@@ -12,7 +12,7 @@ rlf-common = { path = "crates/common" }
 rlf-nn = { path = "crates/nn" }
 rlf-env = { path = "crates/env" }
 rlf-cuda = { path = "crates/cuda" }
-rlf-ppo = { path = "crates/ppo" }
+rlf-ppo = { path = "crates/ppo", default-features = false }
 rocketsim = "0.3.2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

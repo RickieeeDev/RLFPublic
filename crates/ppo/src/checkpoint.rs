@@ -1,110 +1,56 @@
-//! Saving and resuming training: networks, optimizer moments, normalization statistics, counters.
+//! Saving and resuming training: networks, optimizer moments, normalization statistics, counters
+//! and random-stream states.
 //!
-//! A checkpoint is a folder: policy.mlp / value.mlp (rlf_nn::io format), policy.adam / value.adam,
-//! state.bin. Every file is written to a temporary name first and then renamed.
+//! Layout: `<dir>/latest` names the current snapshot folder `<dir>/snapshots/<name>/`, which holds
+//! policy.mlp / value.mlp (rlf_nn::io format), policy.adam / value.adam, state.bin and rng.bin. A
+//! save writes a complete new snapshot first and only then switches `latest` (temp file + rename),
+//! so a crash during a save leaves the previous snapshot in use. The newest `SNAPSHOTS_KEPT`
+//! snapshots are kept. Checkpoints from before snapshots (the files directly in `<dir>`) still load.
+//!
+//! Not saved, by design: the arenas' game state (a resumed run starts from fresh episodes) and the
+//! reward scaler's per-agent running returns, which belong to those episodes and so restart at 0.
 
 use crate::normalize::ObsNormalizer;
-use crate::{Trainer, VecEnv};
 use rlf_common::RunningStats;
 use rlf_nn::io;
 use std::io::{Error, ErrorKind, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const STATE_MAGIC: &[u8; 8] = b"RLFPPO01";
-const ADAM_MAGIC: &[u8; 8] = b"RLFADM01";
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)
-}
 
 fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg.to_string())
 }
 
-fn adam_bytes(m: &[f32], v: &[f32], t: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + m.len() * 8);
-    out.extend_from_slice(ADAM_MAGIC);
-    out.extend_from_slice(&t.to_le_bytes());
-    out.extend_from_slice(&(m.len() as u64).to_le_bytes());
-    for &x in m.iter().chain(v) {
-        out.extend_from_slice(&x.to_le_bytes());
+/// The folder holding the current checkpoint files in `dir`: the snapshot `latest` points to, or
+/// `dir` itself for checkpoints saved before snapshots existed
+pub fn snapshot_dir(dir: impl AsRef<Path>) -> Result<PathBuf> {
+    let dir = dir.as_ref();
+    let latest = dir.join("latest");
+    if latest.exists() {
+        let name = std::fs::read_to_string(&latest)?;
+        let snap = dir.join("snapshots").join(name.trim());
+        if !snap.is_dir() {
+            return Err(bad(&format!("{} names a missing snapshot ({})", latest.display(), name.trim())));
+        }
+        return Ok(snap);
     }
-    out
+    if dir.join("policy.mlp").exists() && dir.join("state.bin").exists() {
+        return Ok(dir.to_path_buf());
+    }
+    Err(Error::new(ErrorKind::NotFound, format!("no checkpoint in {}", dir.display())))
 }
 
-fn parse_adam(b: &[u8]) -> Result<(Vec<f32>, Vec<f32>, u64)> {
-    if b.len() < 24 || &b[..8] != ADAM_MAGIC {
-        return Err(bad("not an optimizer state file"));
-    }
-    let t = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    let n = u64::from_le_bytes(b[16..24].try_into().unwrap()) as usize;
-    if b.len() != 24 + n * 8 {
-        return Err(bad("optimizer state truncated"));
-    }
-    let vals: Vec<f32> = b[24..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    Ok((vals[..n].to_vec(), vals[n..].to_vec(), t))
+/// Whether `dir` holds a checkpoint to resume from
+pub fn has_checkpoint(dir: impl AsRef<Path>) -> bool {
+    snapshot_dir(dir).is_ok()
 }
 
-impl<E: VecEnv + Send> Trainer<E> {
-    pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
-        let dir = dir.as_ref();
-        std::fs::create_dir_all(dir)?;
-        io::save(&self.learner.policy.to_cpu(), dir.join("policy.mlp"))?;
-        io::save(&self.learner.value.to_cpu(), dir.join("value.mlp"))?;
-        for (name, net) in [("policy.adam", &self.learner.policy), ("value.adam", &self.learner.value)] {
-            let (m, v, t) = net.adam.state();
-            write_atomic(&dir.join(name), &adam_bytes(&m, &v, t))?;
-        }
-        let mut s = Vec::new();
-        s.extend_from_slice(STATE_MAGIC);
-        s.extend_from_slice(&self.iteration.to_le_bytes());
-        s.extend_from_slice(&self.total_steps.to_le_bytes());
-        for stats in [self.collector.obs_norm.as_ref().map(|n| &n.stats), self.collector.reward_scaler.as_ref().map(|r| &r.stats)] {
-            match stats {
-                Some(st) => {
-                    s.push(1);
-                    s.extend_from_slice(&st.to_bytes());
-                }
-                None => s.push(0),
-            }
-        }
-        write_atomic(&dir.join("state.bin"), &s)
-    }
-
-    /// Restores a checkpoint saved by `save` (the networks must have the same shapes)
-    pub fn load(&mut self, dir: impl AsRef<Path>) -> Result<()> {
-        let dir = dir.as_ref();
-        let policy = io::load(dir.join("policy.mlp"))?;
-        let value = io::load(dir.join("value.mlp"))?;
-        if policy.num_params() != self.learner.policy.mlp.num_params() || value.num_params() != self.learner.value.mlp.num_params() {
-            return Err(bad("checkpoint network shapes differ from the current config"));
-        }
-        self.learner.policy.load_params(&policy);
-        self.learner.value.load_params(&value);
-        for (name, net) in [("policy.adam", &mut self.learner.policy), ("value.adam", &mut self.learner.value)] {
-            let (m, v, t) = parse_adam(&std::fs::read(dir.join(name))?)?;
-            if m.len() != net.mlp.num_params() {
-                return Err(bad("optimizer state size differs"));
-            }
-            net.adam.set_state(&m, &v, t);
-        }
-        let st = read_state(dir)?;
-        self.iteration = st.iteration;
-        self.total_steps = st.total_steps;
-        if let Some(o) = st.obs_stats {
-            if o.dim() != self.collector.env.obs_dim() {
-                return Err(bad("observation size differs"));
-            }
-            self.collector.obs_norm = Some(ObsNormalizer::from_stats(o));
-        }
-        if let (Some(rs), Some(r)) = (st.reward_stats, &mut self.collector.reward_scaler) {
-            r.stats = rs;
-        }
-        self.collector.sync_from(&self.learner.policy, &self.learner.value);
-        Ok(())
-    }
+/// The file whose modification time changes with every save (for watching a running training)
+pub fn change_marker(dir: impl AsRef<Path>) -> PathBuf {
+    let dir = dir.as_ref();
+    let latest = dir.join("latest");
+    if latest.exists() { latest } else { dir.join("policy.mlp") }
 }
 
 /// Counters and normalization statistics from a checkpoint's state.bin
@@ -115,8 +61,13 @@ pub struct TrainerState {
     pub reward_stats: Option<RunningStats>,
 }
 
+/// Reads state.bin of the checkpoint in `dir` (see `snapshot_dir`)
 pub fn read_state(dir: impl AsRef<Path>) -> Result<TrainerState> {
-    let s = std::fs::read(dir.as_ref().join("state.bin"))?;
+    read_state_file(&snapshot_dir(dir)?)
+}
+
+fn read_state_file(snap: &Path) -> Result<TrainerState> {
+    let s = std::fs::read(snap.join("state.bin"))?;
     if s.len() < 24 || &s[..8] != STATE_MAGIC {
         return Err(bad("not a trainer state file"));
     }
@@ -149,11 +100,11 @@ pub struct Policy {
     pub total_steps: u64,
 }
 
-/// Loads the acting part of a checkpoint folder written by `Trainer::save`
+/// Loads the acting part of the checkpoint in `dir` (written by `Trainer::save`)
 pub fn load_policy(dir: impl AsRef<Path>) -> Result<Policy> {
-    let dir = dir.as_ref();
-    let mlp = io::load(dir.join("policy.mlp"))?;
-    let st = read_state(dir)?;
+    let snap = snapshot_dir(dir)?;
+    let mlp = io::load(snap.join("policy.mlp"))?;
+    let st = read_state_file(&snap)?;
     if let Some(o) = &st.obs_stats {
         if o.dim() != mlp.in_dim() {
             return Err(bad("observation statistics do not match the policy input size"));
@@ -161,3 +112,199 @@ pub fn load_policy(dir: impl AsRef<Path>) -> Result<Policy> {
     }
     Ok(Policy { mlp, obs_norm: st.obs_stats.map(ObsNormalizer::from_stats), iteration: st.iteration, total_steps: st.total_steps })
 }
+
+#[cfg(feature = "gpu")]
+mod trainer_io {
+    use super::*;
+    use crate::{Trainer, VecEnv};
+    use rlf_common::Rng;
+
+    const ADAM_MAGIC: &[u8; 8] = b"RLFADM01";
+    const RNG_MAGIC: &[u8; 8] = b"RLFRNG01";
+    /// Snapshots kept in `<dir>/snapshots` (older ones are deleted after a successful save)
+    const SNAPSHOTS_KEPT: usize = 2;
+
+    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(tmp, path)
+    }
+
+    fn adam_bytes(m: &[f32], v: &[f32], t: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + m.len() * 8);
+        out.extend_from_slice(ADAM_MAGIC);
+        out.extend_from_slice(&t.to_le_bytes());
+        out.extend_from_slice(&(m.len() as u64).to_le_bytes());
+        for &x in m.iter().chain(v) {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+
+    fn parse_adam(b: &[u8]) -> Result<(Vec<f32>, Vec<f32>, u64)> {
+        if b.len() < 24 || &b[..8] != ADAM_MAGIC {
+            return Err(bad("not an optimizer state file"));
+        }
+        let t = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let n = u64::from_le_bytes(b[16..24].try_into().unwrap()) as usize;
+        if b.len() != 24 + n * 8 {
+            return Err(bad("optimizer state truncated"));
+        }
+        let vals: Vec<f32> = b[24..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        Ok((vals[..n].to_vec(), vals[n..].to_vec(), t))
+    }
+
+    /// Random-stream states: per-agent sampling RNGs (GPU words), the learner's shuffle RNG and
+    /// the trainer's RNG
+    pub struct RngState {
+        pub agent_words: Vec<u32>,
+        pub learner: [u64; 4],
+        pub trainer: [u64; 4],
+    }
+
+    fn rng_bytes(st: &RngState) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + st.agent_words.len() * 4 + 64);
+        out.extend_from_slice(RNG_MAGIC);
+        out.extend_from_slice(&(st.agent_words.len() as u64).to_le_bytes());
+        for &w in &st.agent_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &x in st.learner.iter().chain(&st.trainer) {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+
+    fn parse_rng(b: &[u8]) -> Result<RngState> {
+        if b.len() < 16 || &b[..8] != RNG_MAGIC {
+            return Err(bad("not a random-state file"));
+        }
+        let n = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+        if b.len() != 16 + n * 4 + 64 {
+            return Err(bad("random-state file truncated"));
+        }
+        let agent_words = b[16..16 + n * 4].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let tail: Vec<u64> = b[16 + n * 4..].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        Ok(RngState { agent_words, learner: tail[..4].try_into().unwrap(), trainer: tail[4..].try_into().unwrap() })
+    }
+
+    impl<E: VecEnv + Send> Trainer<E> {
+        /// Current random-stream states (what `save` writes to rng.bin)
+        pub fn rng_state(&self) -> RngState {
+            RngState { agent_words: self.collector.rng_dev.to_vec(), learner: self.learner.rng.state(), trainer: self.rng.state() }
+        }
+
+        /// Writes a complete new snapshot, then points `<dir>/latest` at it
+        pub fn save(&self, dir: impl AsRef<Path>) -> Result<()> {
+            let dir = dir.as_ref();
+            let snapshots = dir.join("snapshots");
+            // Unique and sorting by age: iteration, then the save time
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+            let name = format!("{:010}-{nanos:016x}", self.iteration);
+            let snap = snapshots.join(&name);
+            std::fs::create_dir_all(&snap)?;
+
+            io::save(&self.learner.policy.to_cpu(), snap.join("policy.mlp"))?;
+            io::save(&self.learner.value.to_cpu(), snap.join("value.mlp"))?;
+            for (file, net) in [("policy.adam", &self.learner.policy), ("value.adam", &self.learner.value)] {
+                let (m, v, t) = net.adam.state();
+                std::fs::write(snap.join(file), adam_bytes(&m, &v, t))?;
+            }
+            let mut s = Vec::new();
+            s.extend_from_slice(STATE_MAGIC);
+            s.extend_from_slice(&self.iteration.to_le_bytes());
+            s.extend_from_slice(&self.total_steps.to_le_bytes());
+            for stats in [self.collector.obs_norm.as_ref().map(|n| &n.stats), self.collector.reward_scaler.as_ref().map(|r| &r.stats)] {
+                match stats {
+                    Some(st) => {
+                        s.push(1);
+                        s.extend_from_slice(&st.to_bytes());
+                    }
+                    None => s.push(0),
+                }
+            }
+            std::fs::write(snap.join("state.bin"), &s)?;
+            std::fs::write(snap.join("rng.bin"), rng_bytes(&self.rng_state()))?;
+
+            // The switch: only now does the new snapshot become the checkpoint
+            write_atomic(&dir.join("latest"), name.as_bytes())?;
+
+            // Old snapshots go last; failing to delete one does not affect the checkpoint
+            if let Ok(entries) = std::fs::read_dir(&snapshots) {
+                let mut names: Vec<String> = entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                let keep_from = names.len().saturating_sub(SNAPSHOTS_KEPT);
+                for old in &names[..keep_from] {
+                    if *old != name {
+                        let _ = std::fs::remove_dir_all(snapshots.join(old));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Restores the checkpoint in `dir` (the networks must have the same shapes). Returns notes
+        /// about settings that differ from the checkpoint in a harmless way; settings that would
+        /// silently change what the networks see are errors.
+        pub fn load(&mut self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+            let snap = snapshot_dir(dir)?;
+            let mut notes = Vec::new();
+            let policy = io::load(snap.join("policy.mlp"))?;
+            let value = io::load(snap.join("value.mlp"))?;
+            if policy.num_params() != self.learner.policy.mlp.num_params() || value.num_params() != self.learner.value.mlp.num_params() {
+                return Err(bad("checkpoint network shapes differ from the current config"));
+            }
+            let st = read_state_file(&snap)?;
+            // Observation normalization must match: the networks were trained on its outputs
+            match (&st.obs_stats, self.collector.obs_norm.is_some()) {
+                (Some(o), true) if o.dim() != self.collector.env.obs_dim() => return Err(bad("observation size differs from the checkpoint")),
+                (Some(_), false) => {
+                    return Err(bad("the checkpoint was trained with normalize_obs = true: set normalize_obs = true in the config, or use a new checkpoint_dir"));
+                }
+                (None, true) => {
+                    return Err(bad("the checkpoint was trained with normalize_obs = false: set normalize_obs = false in the config, or use a new checkpoint_dir"));
+                }
+                _ => {}
+            }
+
+            self.learner.policy.load_params(&policy);
+            self.learner.value.load_params(&value);
+            for (file, net) in [("policy.adam", &mut self.learner.policy), ("value.adam", &mut self.learner.value)] {
+                let (m, v, t) = parse_adam(&std::fs::read(snap.join(file))?)?;
+                if m.len() != net.mlp.num_params() {
+                    return Err(bad("optimizer state size differs"));
+                }
+                net.adam.set_state(&m, &v, t);
+            }
+            self.iteration = st.iteration;
+            self.total_steps = st.total_steps;
+            if let Some(o) = st.obs_stats {
+                self.collector.obs_norm = Some(ObsNormalizer::from_stats(o));
+            }
+            match (st.reward_stats, &mut self.collector.reward_scaler) {
+                (Some(rs), Some(r)) => r.stats = rs,
+                (Some(_), None) => notes.push("the checkpoint used scale_rewards = true and this run has it off: value targets change scale, the value net re-adapts".into()),
+                (None, Some(_)) => notes.push("the checkpoint has no reward-scaling statistics: they start fresh".into()),
+                (None, None) => {}
+            }
+            let rng_file = snap.join("rng.bin");
+            if rng_file.exists() {
+                let r = parse_rng(&std::fs::read(rng_file)?)?;
+                self.learner.rng = Rng::from_state(r.learner);
+                self.rng = Rng::from_state(r.trainer);
+                if r.agent_words.len() == self.collector.rng_dev.len() {
+                    self.collector.rng_dev.upload(&r.agent_words);
+                } else {
+                    notes.push("the number of agents changed: per-agent random streams start fresh".into());
+                }
+            } else {
+                notes.push("checkpoint from before random-state saving: random streams start fresh".into());
+            }
+            self.collector.sync_from(&self.learner.policy, &self.learner.value);
+            Ok(notes)
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub use trainer_io::RngState;
