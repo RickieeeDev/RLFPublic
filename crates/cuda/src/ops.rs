@@ -469,6 +469,27 @@ pub fn ppo_value_loss_to(gpu: &Gpu, s: &mut Scratch, rows: usize, v: DevPtr, tar
     gpu.launch(gpu.k.reduce_block_stats, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::I(1), Arg::P(s.hi.ptr()), Arg::P(out)]);
 }
 
+/// Log-probability of each row's action under `logits` (rows × n), written to `out` (rows)
+pub fn action_logp(gpu: &Gpu, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, out: DevPtr) {
+    gpu.launch(gpu.k.action_logp, (rows.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(out)]);
+}
+
+/// Floats `ppo_kl_to` writes: (sum, comp) of the KL terms
+pub const KL_STATS: usize = 2;
+
+/// Sum of the approximate KL(reference || logits) at the rows' actions over the rows whose rollout
+/// index (`idx`, u32 per row) is a multiple of `stride`, with reference log-probability
+/// `ref_logp[index / stride]`; left on the GPU at `out` (KL_STATS floats)
+#[allow(clippy::too_many_arguments)]
+pub fn ppo_kl_to(gpu: &Gpu, s: &mut Scratch, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, idx: DevPtr, stride: usize, ref_logp: DevPtr, out: DevPtr) {
+    let blocks = rows.div_ceil(THREADS as usize);
+    s.ensure(blocks * 2);
+    gpu.launch(gpu.k.ppo_kl, (blocks as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(idx), Arg::I(stride as i32), Arg::P(ref_logp), Arg::P(s.hi.ptr()),
+    ]);
+    gpu.launch(gpu.k.reduce_block_stats, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::I(1), Arg::P(s.hi.ptr()), Arg::P(out)]);
+}
+
 /// L2 norm of n values and the gradient-clip control for `GpuAdam::step_ctl`, written to `ctl`
 /// (NORM_CTL floats: norm, clip factor min(1, max_norm / norm), 1 if finite else 0). Same values as
 /// `norm` plus the host-side clip decision, without waiting.

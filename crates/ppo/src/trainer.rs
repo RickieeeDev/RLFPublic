@@ -39,7 +39,9 @@ pub struct PpoConfig {
     pub policy_lr: f32,
     pub value_lr: f32,
     pub max_grad_norm: f32,
-    /// Stop further updates when approximate KL exceeds 1.5 × this
+    /// Stop the policy's updates when its approximate KL from the policy at the start of the
+    /// iteration's update exceeds 1.5 × this (the critic keeps training). Measured from the start
+    /// of the update, not from the collecting policy, so the lag `overlap` adds does not count.
     pub target_kl: Option<f32>,
     /// Check KL before each optimizer update. False retains one check after each epoch.
     pub kl_check_minibatch: bool,
@@ -153,11 +155,17 @@ pub struct IterStats {
     pub explained_variance: f32,
     pub policy_grad_norm: f32,
     pub value_grad_norm: f32,
+    /// Approximate KL of the updated policy from the policy at the start of this update (what the
+    /// KL guard checks; `policy.approx_kl` is from the collecting policy). 0 without target_kl.
+    pub update_kl: f32,
     /// Gradient norm of the shared layers (0 without them)
     pub shared_grad_norm: f32,
     pub epochs_run: usize,
-    /// Completed policy + value minibatch updates (an early stop can interrupt an epoch)
+    /// Completed policy (actor) minibatch updates; the KL guard can stop them early
     pub minibatches_run: usize,
+    /// Completed value (critic) minibatch updates: the full budget, unless statistics went non-finite
+    pub critic_updates: usize,
+    /// The KL guard stopped the actor (the critic kept training)
     pub kl_stopped: bool,
     /// Policy learning rate after this iteration's optional adaptation
     pub policy_lr: f32,
@@ -178,6 +186,15 @@ fn build_mlp(input: usize, hidden: &[usize], output: usize, act: Activation, out
 /// Rows per batched value forward over a finished rollout (bounds the activation memory: 4 x 1024
 /// hidden at 16k rows is ~400 MB)
 const VALUE_CHUNK: usize = 16384;
+
+/// Rows the KL guard keeps its reference for: every stride-th rollout row, at most every 8th, and
+/// at least this many rows (a KL estimate over thousands of rows per minibatch is precise enough,
+/// and the reference costs a policy forward over these rows)
+const GUARD_ROWS: usize = 16384;
+
+fn guard_stride(rollout_rows: usize) -> usize {
+    (rollout_rows / GUARD_ROWS).clamp(1, 8)
+}
 
 /// The GPU side of a rollout: normalized observations, actions, log-probabilities and values,
 /// written by the collector's kernels and read directly by the learner (never copied to the host)
@@ -556,47 +573,73 @@ struct LearnerBuffers {
     /// Gradients at the shared layers' output: from the policy (then the sum), from the value net
     d_feat: DeviceBuffer<f32>,
     d_feat_v: DeviceBuffer<f32>,
+    /// The KL guard's reference: log-probabilities of the actions of every `guard_stride`-th
+    /// rollout row under the policy at the start of the update, and those rows' indices
+    start_logp: DeviceBuffer<f32>,
+    probe_idx: DeviceBuffer<u32>,
     /// Per-minibatch stats written by the GPU during an epoch, downloaded once at its end
     stats: DeviceBuffer<f32>,
     scratch: Scratch,
 }
 
 /// Floats per minibatch in `LearnerBuffers::stats`: policy loss sums, policy norm control,
-/// value loss sums, value norm control, shared-layer norm control
-const SLOT: usize = SHARED_CTL + gops::NORM_CTL;
+/// value loss sums, value norm control, shared-layer norm control, KL from the update's start
+const SLOT: usize = GUARD_KL + gops::KL_STATS;
+/// Offset of the KL from the start of the update (the guard's) in a slot
+const GUARD_KL: usize = SHARED_CTL + gops::NORM_CTL;
 /// Offset of the shared layers' norm control in a slot
 const SHARED_CTL: usize = gops::POLICY_STATS + gops::NORM_CTL + gops::VALUE_STATS + gops::NORM_CTL;
 
-/// Loss statistics are sample-weighted, while gradient norms describe optimizer steps.
+/// Loss statistics are sample-weighted, while gradient norms describe optimizer steps. Actor
+/// (policy and shared-layer) and critic updates are counted apart: the critic keeps training
+/// after the KL guard stops the actor.
 #[derive(Default)]
 struct UpdateTotals {
-    sums: [CompSum; 5],
+    /// Policy loss, entropy, KL, clipped fraction; the value loss; the KL from the update's start
+    sums: [CompSum; 6],
+    /// Gradient norms: policy, value, shared layers
     norms: [CompSum; 3],
-    samples: usize,
-    batches: usize,
+    /// Rows the KL from the update's start was measured on
+    guard_rows: usize,
+    actor_samples: usize,
+    actor_batches: usize,
+    critic_samples: usize,
+    critic_batches: usize,
 }
 
 impl UpdateTotals {
-    fn add(&mut self, rows: usize, st: &[f32]) {
+    /// A minibatch that updated the actor (policy statistics and norms in `st` are valid), with
+    /// `guard_rows` of its rows in the KL guard's reference
+    fn add_actor(&mut self, rows: usize, guard_rows: usize, st: &[f32]) {
+        self.guard_rows += guard_rows;
         for k in 0..4 { self.sums[k].add_comp(CompSum { sum: st[2 * k], comp: st[2 * k + 1] }); }
+        self.sums[5].add_comp(CompSum { sum: st[GUARD_KL], comp: st[GUARD_KL + 1] });
+        self.norms[0].add(st[gops::POLICY_STATS]);
+        self.norms[2].add(st[SHARED_CTL]);
+        self.actor_samples += rows;
+        self.actor_batches += 1;
+    }
+
+    /// A minibatch that updated the critic (value statistics and norm in `st` are valid)
+    fn add_critic(&mut self, rows: usize, st: &[f32]) {
         let vo = gops::POLICY_STATS + gops::NORM_CTL;
         self.sums[4].add_comp(CompSum { sum: st[vo], comp: st[vo + 1] });
-        self.norms[0].add(st[gops::POLICY_STATS]);
         self.norms[1].add(st[vo + gops::VALUE_STATS]);
-        self.norms[2].add(st[SHARED_CTL]);
-        self.samples += rows;
-        self.batches += 1;
+        self.critic_samples += rows;
+        self.critic_batches += 1;
     }
 
     fn write(&self, ent_coef: f32, stats: &mut IterStats) {
-        let mean = |s: CompSum| s.value() / self.samples.max(1) as f32;
-        let entropy = mean(self.sums[1]);
-        stats.policy = PolicyStats { loss: mean(self.sums[0]) - ent_coef * entropy, entropy, approx_kl: mean(self.sums[2]), clip_frac: mean(self.sums[3]) };
-        stats.value_loss = 0.5 * mean(self.sums[4]);
-        stats.policy_grad_norm = self.norms[0].value() / self.batches.max(1) as f32;
-        stats.value_grad_norm = self.norms[1].value() / self.batches.max(1) as f32;
-        stats.shared_grad_norm = self.norms[2].value() / self.batches.max(1) as f32;
-        stats.minibatches_run = self.batches;
+        let actor = |s: CompSum| s.value() / self.actor_samples.max(1) as f32;
+        let entropy = actor(self.sums[1]);
+        stats.policy = PolicyStats { loss: actor(self.sums[0]) - ent_coef * entropy, entropy, approx_kl: actor(self.sums[2]), clip_frac: actor(self.sums[3]) };
+        stats.value_loss = 0.5 * self.sums[4].value() / self.critic_samples.max(1) as f32;
+        stats.update_kl = self.sums[5].value() / self.guard_rows.max(1) as f32;
+        stats.policy_grad_norm = self.norms[0].value() / self.actor_batches.max(1) as f32;
+        stats.value_grad_norm = self.norms[1].value() / self.critic_batches.max(1) as f32;
+        stats.shared_grad_norm = self.norms[2].value() / self.actor_batches.max(1) as f32;
+        stats.minibatches_run = self.actor_batches;
+        stats.critic_updates = self.critic_batches;
     }
 }
 
@@ -694,6 +737,32 @@ impl Learner {
         if self.order.len() != total {
             self.order = (0..total as u32).collect();
         }
+        // The KL guard's reference: the policy as it is now, before this update. One forward over
+        // the rollout. (The rollout's own log-probabilities are from the collecting policy, which
+        // with overlap is an update behind: guarding on them would stop updates for that lag.)
+        // Only every stride-th row is kept, which makes this forward a fraction of the update's cost.
+        let guard = self.cfg.target_kl.is_some();
+        let stride = guard_stride(total);
+        if guard {
+            let probes = total.div_ceil(stride);
+            dv.start_logp.ensure(probes);
+            dv.probe_idx.ensure(probes);
+            dv.probe_idx.upload(&(0..probes).map(|i| (i * stride) as u32).collect::<Vec<_>>());
+            let mut p0 = 0;
+            while p0 < probes {
+                let rows = mb.min(probes - p0);
+                let idx = dv.probe_idx.at(p0);
+                gops::gather_rows(&gpu, rows, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
+                gops::gather_rows(&gpu, rows, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
+                let x = match &mut self.shared {
+                    Some(s) => s.forward_dev(&dv.mb_obs, rows).ptr(),
+                    None => dv.mb_obs.ptr(),
+                };
+                let logits = self.policy.forward_ptr(x, rows).ptr();
+                gops::action_logp(&gpu, rows, na, logits, dv.mb_actions.ptr(), dv.start_logp.at(p0));
+                p0 += rows;
+            }
+        }
 
         let batches_per_epoch = total.div_ceil(mb);
         dv.stats.ensure(batches_per_epoch * SLOT);
@@ -701,18 +770,27 @@ impl Learner {
 
         let mut totals = UpdateTotals::default();
         let mut rejected_policy = None;
+        // Once the KL guard stops the actor, its parameters and Adam state stay as they are and
+        // the remaining minibatches train the critic only (with shared layers: the value
+        // network's own layers, since changing the shared ones would change the policy)
+        let mut actor_stopped = false;
+        // Non-finite statistics stop every update
+        let mut broken = false;
         for epoch in 0..self.cfg.epochs {
             self.rng.shuffle(&mut self.order);
             dv.order.upload(&self.order);
+            let stopped_before = actor_stopped;
             let mut epoch_kl = CompSum::default();
             let mut epoch_samples = 0usize;
             let mut stop_kl = None;
-            let mut sizes = Vec::with_capacity(batches_per_epoch);
+            // (rows, whether the actor was updated, rows in the guard's reference) per minibatch
+            let mut slots: Vec<(usize, bool, usize)> = Vec::with_capacity(batches_per_epoch);
             let mut start = 0;
             while start < total {
                 let m = mb.min(total - start);
-                let slot = sizes.len() * SLOT;
+                let slot = slots.len() * SLOT;
                 let idx = dv.order.at(start);
+                let guard_rows = if guard { self.order[start..start + m].iter().filter(|&&i| i as usize % stride == 0).count() } else { 0 };
                 gops::gather_rows(&gpu, m, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
                 gops::gather_rows(&gpu, m, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
                 gops::gather_rows(&gpu, m, 1, idx, g.logp.ptr(), dv.mb_logp.ptr());
@@ -727,52 +805,75 @@ impl Learner {
                     Some(s) => s.forward_dev(&dv.mb_obs, m).ptr(),
                     None => dv.mb_obs.ptr(),
                 };
-                let logits = self.policy.forward_ptr(x, m).ptr();
-                gops::ppo_policy_loss_to(
-                    &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
-                );
-                if self.cfg.kl_check_minibatch && self.cfg.target_kl.is_some() {
-                    let mut checked = [0.0f32; gops::POLICY_STATS];
-                    dv.stats.download_at(slot, &mut checked);
-                    let mean = |i: usize| CompSum { sum: checked[2 * i], comp: checked[2 * i + 1] }.value() / m as f32;
-                    let kl = mean(2);
-                    if !checked.iter().all(|v| v.is_finite()) || kl > 1.5 * self.cfg.target_kl.unwrap() {
-                        if !checked.iter().all(|v| v.is_finite()) {
-                            stats.notes.push("stopped PPO updates: non-finite loss statistics".into());
+                let mut actor = !actor_stopped;
+                if actor {
+                    let logits = self.policy.forward_ptr(x, m).ptr();
+                    gops::ppo_policy_loss_to(
+                        &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
+                    );
+                    if guard {
+                        gops::ppo_kl_to(&gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), idx, stride, dv.start_logp.ptr(), dv.stats.at(slot + GUARD_KL));
+                    }
+                    if self.cfg.kl_check_minibatch && guard {
+                        let mut checked = [0.0f32; SLOT];
+                        dv.stats.download_at(slot, &mut checked);
+                        let mean = |i: usize| CompSum { sum: checked[2 * i], comp: checked[2 * i + 1] }.value() / m as f32;
+                        // The policy statistics and the guard's KL (the rest of the slot is not written yet)
+                        let kl = CompSum { sum: checked[GUARD_KL], comp: checked[GUARD_KL + 1] }.value() / guard_rows.max(1) as f32;
+                        let finite = checked[..gops::POLICY_STATS].iter().chain(&checked[GUARD_KL..]).all(|v| v.is_finite());
+                        if !finite || kl > 1.5 * self.cfg.target_kl.unwrap() {
+                            stop_kl = Some(kl);
+                            let entropy = mean(1);
+                            rejected_policy = Some(PolicyStats { loss: mean(0) - self.cfg.ent_coef * entropy, entropy, approx_kl: mean(2), clip_frac: mean(3) });
+                            stats.update_kl = kl;
+                            if !finite {
+                                // Nothing is updated from here on, this minibatch included
+                                stats.notes.push("stopped PPO updates: non-finite loss statistics".into());
+                                broken = true;
+                                break;
+                            }
+                            // The rejected minibatch does not change the actor or its Adam clock;
+                            // the critic still learns from it
+                            actor_stopped = true;
+                            actor = false;
                         }
-                        stop_kl = Some(kl);
-                        let entropy = mean(1);
-                        rejected_policy = Some(PolicyStats { loss: mean(0) - self.cfg.ent_coef * entropy, entropy, approx_kl: kl, clip_frac: mean(3) });
-                        // The rejected minibatch has not changed either network or Adam's clock.
-                        break;
                     }
                 }
-                let shared = self.shared.is_some();
-                self.policy.train_step_input_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl, shared.then(|| dv.d_feat.ptr()));
+                let shared = self.shared.is_some() && actor;
+                if actor {
+                    self.policy.train_step_input_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl, shared.then(|| dv.d_feat.ptr()));
+                }
 
                 let v = self.value.forward_ptr(x, m).ptr();
                 gops::ppo_value_loss_to(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr(), v_stats);
                 self.value.train_step_input_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl, shared.then(|| dv.d_feat_v.ptr()));
-                if let Some(s) = &mut self.shared {
+                if let (Some(s), true) = (&mut self.shared, actor) {
                     // Gradient of policy loss + value_coef * value loss at the shared output
                     gops::axpy(&gpu, m * s.out_dim(), self.cfg.value_coef, dv.d_feat_v.ptr(), dv.d_feat.ptr());
                     s.train_step_to(&dv.d_feat, self.cfg.max_grad_norm, dv.stats.at(slot + SHARED_CTL));
                 }
-                sizes.push(m);
+                slots.push((m, actor, guard_rows));
                 start += m;
             }
 
             // Fetch completed update statistics once per epoch. Optional pre-update KL checks
             // above read only the policy statistics, before the backward/Adam work is queued.
-            let n_stats = sizes.len() * SLOT;
+            let n_stats = slots.len() * SLOT;
             dv.stats.download(&mut host_stats[..n_stats]);
-            for (j, &m) in sizes.iter().enumerate() {
+            for (j, &(m, actor, guard_rows)) in slots.iter().enumerate() {
                 let st = &host_stats[j * SLOT..(j + 1) * SLOT];
-                totals.add(m, st);
-                epoch_kl.add_comp(CompSum { sum: st[4], comp: st[5] });
-                epoch_samples += m;
+                totals.add_critic(m, st);
+                if actor {
+                    totals.add_actor(m, guard_rows, st);
+                    epoch_kl.add_comp(CompSum { sum: st[GUARD_KL], comp: st[GUARD_KL + 1] });
+                    epoch_samples += guard_rows;
+                }
             }
             stats.epochs_run = epoch + 1;
+            if stopped_before {
+                // Critic-only epoch: no actor update to judge
+                continue;
+            }
             let kl = stop_kl.unwrap_or_else(|| epoch_kl.value() / epoch_samples.max(1) as f32);
             if let Some(target) = self.cfg.target_kl {
                 let stopped = stop_kl.is_some() || !kl.is_finite() || kl > 1.5 * target;
@@ -785,16 +886,30 @@ impl Learner {
                 }
                 if stopped {
                     stats.kl_stopped = true;
-                    if self.cfg.kl_check_minibatch || !kl.is_finite() {
-                        stats.notes.push(format!("PPO stop with KL {kl:.4} after {} minibatch updates (limit {:.4})", totals.batches, 1.5 * target));
+                    actor_stopped = true;
+                    if broken || !kl.is_finite() {
+                        if !broken {
+                            stats.notes.push(format!("stopped PPO updates: non-finite KL after {} actor updates", totals.actor_batches));
+                        }
+                        break;
                     }
-                    break;
+                    if self.cfg.kl_check_minibatch {
+                        stats.notes.push(format!(
+                            "actor stopped with KL {kl:.4} from the update's start after {} minibatch updates (limit {:.4}); the critic keeps training",
+                            totals.actor_batches,
+                            1.5 * target
+                        ));
+                    }
                 }
             }
         }
+        let rejected_kl = stats.update_kl;
         totals.write(self.cfg.ent_coef, stats);
-        if totals.batches == 0 {
-            if let Some(policy) = rejected_policy { stats.policy = policy; }
+        if totals.actor_batches == 0 {
+            if let Some(policy) = rejected_policy {
+                stats.policy = policy;
+                stats.update_kl = rejected_kl;
+            }
         }
         stats.policy_lr = self.policy.adam.lr;
         stats.explained_variance = r.explained_variance();
@@ -904,6 +1019,8 @@ impl<E: VecEnv + Send> Trainer<E> {
                 d_v: z(),
                 d_feat: z(),
                 d_feat_v: z(),
+                start_logp: z(),
+                probe_idx: DeviceBuffer::zeros(gpu, 0),
                 stats: z(),
                 scratch: Scratch::new(gpu),
             },
@@ -1223,7 +1340,8 @@ mod tests {
             let vo = gops::POLICY_STATS + gops::NORM_CTL;
             st[vo] = mse * rows as f32;
             st[vo + gops::VALUE_STATS] = vg;
-            totals.add(rows, &st);
+            totals.add_actor(rows, rows, &st);
+            totals.add_critic(rows, &st);
         }
         let mut got = IterStats::default();
         totals.write(0.0, &mut got);
@@ -1250,37 +1368,71 @@ mod tests {
         assert_eq!(schedule.next(1e-4, 0.1, 0.03, false), 1e-4);
     }
 
+    /// The KL guard measures drift from the policy at the start of the update: a large gap to
+    /// the collecting policy (overlap lag) alone never stops the actor, a too-large update does
+    /// (actor and shared layers then frozen, the critic keeps its whole budget), and non-finite
+    /// statistics stop both
     #[test]
-    fn kl_guard_rejects_before_either_optimizer_steps() {
+    fn kl_guard_judges_the_update_and_keeps_training_the_critic() {
         let gpu = match Gpu::new(0) {
             Ok(g) => g,
             Err(e) => return println!("skipping: no CUDA GPU ({e})"),
         };
-        for old_logp in [-4.0, f32::NAN] {
-            let cfg = PpoConfig {
-                steps_per_iter: 2, minibatch_size: 16, epochs: 3,
-                policy_hidden: vec![8], value_hidden: vec![8], policy_lr: 1e-3, value_lr: 1e-3,
-                normalize_obs: false, scale_rewards: false, target_kl: Some(0.01), kl_check_minibatch: true,
-                adaptive_policy_lr: Some(AdaptiveLr { min: 1e-4, max: 3e-3 }), ..PpoConfig::default()
-            };
-            let mut trainer = Trainer::new(crate::cartpole::CartPole::new(16, 4), cfg, &gpu);
-            let policy = trainer.learner.policy.to_cpu();
-            let value = trainer.learner.value.to_cpu();
-            let mut r = Rollout::new(2, 16);
-            r.advantages.fill(-1.0);
-            r.returns.fill(1.0);
-            let mut data = RolloutGpu::new(&gpu, 2, 16, 4);
-            data.logp.upload(&vec![old_logp; 32]);
-            let mut stats = IterStats::default();
-            trainer.learner.update(&r, &data, &mut stats);
-            assert!(stats.kl_stopped);
-            assert_eq!(stats.minibatches_run, 0);
-            assert_eq!(trainer.learner.policy.adam.state().2, 0);
-            assert_eq!(trainer.learner.value.adam.state().2, 0);
-            assert_eq!(trainer.learner.policy.to_cpu().params(), policy.params());
-            assert_eq!(trainer.learner.value.to_cpu().params(), value.params());
-            assert_eq!(stats.policy_lr, 1e-3 / 1.5);
-            assert_eq!(trainer.learner.value.adam.lr, 1e-3);
+        // (case, old log-prob, policy LR, adaptive LR bounds)
+        let cases = [("lag only", -4.0, 1e-5, AdaptiveLr { min: 1e-6, max: 1e-4 }), ("large update", -0.7, 0.5, AdaptiveLr { min: 0.01, max: 1.0 }), ("non-finite", f32::NAN, 1e-3, AdaptiveLr { min: 1e-4, max: 3e-3 })];
+        for shared_hidden in [vec![], vec![8]] {
+            for (name, old_logp, policy_lr, bounds) in cases {
+                let cfg = PpoConfig {
+                    steps_per_iter: 2, minibatch_size: 16, epochs: 3,
+                    shared_hidden: shared_hidden.clone(), policy_hidden: vec![8], value_hidden: vec![8], policy_lr, value_lr: 1e-3,
+                    normalize_obs: false, scale_rewards: false, target_kl: Some(0.01), kl_check_minibatch: true,
+                    adaptive_policy_lr: Some(bounds), ..PpoConfig::default()
+                };
+                let mut trainer = Trainer::new(crate::cartpole::CartPole::new(16, 4), cfg, &gpu);
+                let l = &mut trainer.learner;
+                let value = l.value.to_cpu();
+                let mut r = Rollout::new(2, 16);
+                r.advantages.fill(-1.0);
+                r.returns.fill(1.0);
+                let mut data = RolloutGpu::new(&gpu, 2, 16, 4);
+                // Varied observations, so the policy's outputs differ between rows
+                data.obs.upload(&(0..32 * 4).map(|i| ((i * 37 % 11) as f32 - 5.0) * 0.2).collect::<Vec<_>>());
+                data.logp.upload(&vec![old_logp; 32]);
+                let mut stats = IterStats::default();
+                l.update(&r, &data, &mut stats);
+                let case = format!("{name}, shared {shared_hidden:?}");
+                let shared_steps = l.shared.as_ref().map(|s| s.adam.state().2);
+                match name {
+                    "lag only" => {
+                        assert!(stats.policy.approx_kl > 0.015, "{case}: the test needs a large gap to the collecting policy ({})", stats.policy.approx_kl);
+                        assert!(!stats.kl_stopped, "{case}: lag alone stopped the actor (update KL {})", stats.update_kl);
+                        assert_eq!((stats.minibatches_run, stats.critic_updates), (6, 6), "{case}");
+                        assert_eq!(l.policy.adam.state().2, 6, "{case}");
+                    }
+                    "large update" => {
+                        // The first minibatch starts at the reference (KL 0); its huge step trips the next
+                        assert!(stats.kl_stopped, "{case}");
+                        assert_eq!(stats.minibatches_run, 1, "{case}");
+                        assert_eq!(l.policy.adam.state().2, 1, "{case}");
+                        if let Some(steps) = shared_steps {
+                            assert_eq!(steps, 1, "{case}: the shared layers stop with the actor");
+                        }
+                        assert_eq!(stats.critic_updates, 6, "{case}");
+                        assert_eq!(l.value.adam.state().2, 6, "{case}");
+                        assert_ne!(l.value.to_cpu().params(), value.params(), "{case}: the critic must learn");
+                        assert_eq!(stats.policy_lr, policy_lr / 1.5, "{case}");
+                    }
+                    _ => {
+                        assert!(stats.kl_stopped, "{case}");
+                        assert_eq!((stats.minibatches_run, stats.critic_updates), (0, 0), "{case}");
+                        assert_eq!((l.policy.adam.state().2, l.value.adam.state().2), (0, 0), "{case}");
+                        assert_eq!(shared_steps.unwrap_or(0), 0, "{case}");
+                        assert_eq!(l.value.to_cpu().params(), value.params(), "{case}");
+                        assert_eq!(stats.policy_lr, policy_lr / 1.5, "{case}");
+                    }
+                }
+                assert_eq!(l.value.adam.lr, 1e-3, "{case}");
+            }
         }
     }
 }
