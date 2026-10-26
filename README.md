@@ -1,0 +1,516 @@
+# rlf
+
+A from-scratch reinforcement learning framework in Rust for training Rocket League bots with PPO.
+
+- **Simulation**: [RocketSim](https://crates.io/crates/rocketsim): thousands of arenas stepped in parallel on the CPU, in all five game modes and any team size from 1v1 to 3v3.
+- **Learning**: PPO with separate policy and value networks. It is written by hand with no ML framework: a CPU MLP with explicit backprop, plus its own CUDA kernels (GEMM, losses, sampling, Adam) called through raw CUDA driver API bindings.
+- **Throughput**: collection overlaps training, CPU env stepping is pipelined with GPU inference, inference is replayed as CUDA graphs, and the rollout stays on the GPU end to end.
+- **Numerics**: compensated (double-word) sums everywhere, and GPU kernels that reproduce the CPU reference bit for bit where it matters. All of this is covered by tests.
+
+---
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Workspace layout](#workspace-layout)
+- [Training](#training)
+  - [Configuration reference](#configuration-reference)
+  - [Output, checkpoints and stopping](#output-checkpoints-and-stopping)
+  - [Reading the metrics](#reading-the-metrics)
+- [Watching a policy: `play`](#watching-a-policy-play)
+- [Benchmarks: `bench`](#benchmarks-bench)
+- [How it works](#how-it-works)
+  - [Environment](#environment)
+  - [PPO](#ppo)
+  - [The training loop and its parallelism](#the-training-loop-and-its-parallelism)
+  - [Neural networks and CUDA](#neural-networks-and-cuda)
+  - [Numerical precision](#numerical-precision)
+- [Extending](#extending)
+- [Testing](#testing)
+- [Known limitations](#known-limitations)
+
+---
+
+## Requirements
+
+| | |
+|---|---|
+| Rust | 1.95+ (edition 2024) |
+| GPU | NVIDIA with CUDA. Training requires it. |
+| CUDA toolkit | `nvcc` is needed to build `rlf-cuda` (and therefore `train`, `play` and `bench`) |
+| Host compiler | On Windows, MSVC (Visual Studio 2019/2022 or Build Tools). On Linux, the system compiler. |
+| Collision meshes | Dumped from Rocket League with [RLArenaCollisionDumper](https://github.com/ZealanL/RLArenaCollisionDumper), placed in `collision_meshes/` |
+| Viewer (optional) | `cargo install --locked rocketsim_viewer --version 0.3.2`, used by `play` |
+
+The project is developed on Windows with an AMD Zen 4 CPU and an RTX 50xx GPU. It also builds on Linux (`/usr/local/cuda`).
+
+### Build settings worth knowing
+
+- `.cargo/config.toml` compiles with `-C target-cpu=native`. The CPU GEMM relies on hardware FMA, and AVX-512 is used when the CPU has it. Binaries built this way may not run on a different CPU.
+- The release profile uses fat LTO, `codegen-units = 1` and `panic = "abort"`.
+- Tests run at `opt-level = 3` because they check numerics on the same code paths as release builds.
+
+### CUDA build variables
+
+`crates/cuda/build.rs` compiles `kernels/nn.cu` into one fatbin that is embedded in the binary.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CUDA_PATH` | newest install under `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`, else `/usr/local/cuda` | CUDA toolkit root |
+| `RLF_CUDA_ARCH` | `120` (RTX 50xx) | Compute capability, e.g. `89` for RTX 40xx or `86` for RTX 30xx. Native SASS plus PTX is emitted, so newer GPUs can JIT the PTX. |
+| `RLF_CCBIN` | newest MSVC `Hostx64\x64` on Windows | Folder containing the host compiler |
+
+Kernels are compiled with IEEE-precise division and square root, with denormals kept (`-prec-div=true -prec-sqrt=true -ftz=false`).
+
+---
+
+## Quick start
+
+```sh
+# 1. Put the dumped meshes in place: collision_meshes/soccar, collision_meshes/hoops, collision_meshes/dropshot
+# 2. Set your GPU's architecture if it isn't an RTX 50xx
+set RLF_CUDA_ARCH=89                # Windows cmd   (Linux: export RLF_CUDA_ARCH=89)
+
+# 3. Train
+cargo run --release -p train -- configs/soccar_1v1.toml
+
+# 4. Watch it, live, in another terminal (reloads whenever a new checkpoint is saved)
+cargo run --release -p play -- checkpoints/soccar_1v1
+```
+
+Press `q` in the training dashboard to save and exit. The next run with `resume = true` continues from the checkpoint.
+
+---
+
+## Workspace layout
+
+```
+rlf/
+├── Cargo.toml            workspace (crates/*, apps/*)
+├── .cargo/config.toml    target-cpu=native
+├── configs/
+│   └── soccar_1v1.toml   example training config
+├── crates/
+│   ├── common/           rlf-common: RNG, compensated sums, running statistics
+│   ├── nn/               rlf-nn:     CPU MLP, GEMM, Adam, init, model I/O
+│   ├── cuda/             rlf-cuda:   CUDA driver bindings, kernels, GPU MLP / ops
+│   ├── env/              rlf-env:    RocketSim env pool, obs, actions, rewards, terminals, setters
+│   └── ppo/              rlf-ppo:    PPO trainer, rollout buffer, normalization, checkpoints
+└── apps/
+    ├── train/            training binary with a terminal dashboard
+    ├── play/             watch or play against a checkpoint in rocketsim-viewer
+    └── bench/            throughput benchmarks
+```
+
+Dependency graph:
+
+```
+common ◄── nn ◄── cuda ◄──┐
+   ▲        ▲              ├── ppo ◄── train, play
+   └─────── env ◄──────────┘
+```
+
+| Crate | Key items |
+|---|---|
+| `rlf-common` | `Rng` (xoshiro256++, with `fork` for independent streams), `CompSum` (double-word compensated sum), `fsum`, `RunningStats` (mergeable mean/variance, serializable) |
+| `rlf-nn` | `Mlp` (flat parameter buffer, hand-written forward/backward), `Workspace`, `Activation` (Identity, ReLU, LeakyReLU, Tanh), `gemm` (parallel CPU GEMM), `Adam`, `clip_grad_norm`, `init::init_orthogonal`, `io::{save, load}` |
+| `rlf-cuda` | `Gpu`, `DeviceBuffer`, `HostBuffer` (pinned), `GraphExec`, `GpuMlp`, `ops::{gemm, gemm_ex, col_sums, norm_ctl, GpuAdam, ppo_policy_loss_to, ppo_value_loss_to, normalize_obs, sample_actions, gather_rows, …}` |
+| `rlf-env` | `EnvPool`, `EnvConfig`, `EnvComponents`, `StepBuffers`, `GameState`, traits `ObsBuilder` / `ActionParser` / `RewardFn` / `TerminalCondition` / `StateSetter` and their default implementations |
+| `rlf-ppo` | `Trainer`, `PpoConfig`, `IterStats`, `VecEnv` trait, `Rollout`, `ObsNormalizer`, `RewardScaler`, `checkpoint::{load_policy, read_state}`, `CartPole` |
+
+---
+
+## Training
+
+```sh
+cargo run --release -p train -- <config.toml>
+# or, after building:
+target/release/train configs/soccar_1v1.toml
+```
+
+At startup the trainer prints the GPU, arena and agent counts, network shapes, steps per iteration and the seed. With `seed = -1` the seed it prints can be put back into the config to repeat the run exactly.
+
+### Configuration reference
+
+Unknown keys are an error, so typos don't fail silently. Every section except `[[arenas]]` is optional.
+
+#### Top level
+
+| Key | Default | Meaning |
+|---|---|---|
+| `seed` | `-1` | `-1` picks a fresh random seed each run. `0` or more gives a fixed, reproducible run. |
+| `meshes` | `"collision_meshes"` | Collision mesh folder |
+| `checkpoint_dir` | (required) | Where checkpoints and `metrics.csv` go |
+| `checkpoint_every` | `20` | Save every N iterations |
+| `resume` | `true` | Continue from `checkpoint_dir` if it contains a checkpoint |
+| `tick_skip` | `8` | Physics ticks (120 Hz) per decision. `8` gives 15 decisions/s, `6` gives 20/s. |
+| `threads` | `0` | Rayon worker threads (`0` = all cores) |
+| `tui` | `true` | Full-screen live dashboard. Falls back to plain lines when stdout is not a terminal. |
+| `tui_fps` | `2` | Dashboard redraws per second. Lower leaves more CPU for the simulation. |
+
+#### `[[arenas]]` (repeatable)
+
+Any mix of modes and team sizes can train together. Every agent shares one policy, and the observation tells it which mode it is in.
+
+| Key | Meaning |
+|---|---|
+| `mode` | `soccar`, `hoops`, `heatseeker`, `snowday` or `dropshot` |
+| `blue`, `orange` | Cars per team (0–3, at least one car in total) |
+| `count` | Number of such arenas |
+
+```toml
+[[arenas]]
+mode = "soccar"
+blue = 1
+orange = 1
+count = 2048
+
+[[arenas]]
+mode = "hoops"
+blue = 2
+orange = 2
+count = 256
+```
+
+More arenas means more agents per step, which spreads fixed per-step overheads (kernel launches, synchronization) over more samples.
+
+#### `[episodes]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `timeout_seconds` | `300` | Truncate an episode after this much game time |
+| `no_touch_seconds` | `30` | Truncate when nobody has touched the ball for this long |
+| `kickoff_weight` | `1.0` | Relative probability of starting from a random standard kickoff |
+| `random_weight` | `1.0` | Relative probability of starting from a random field: ball anywhere and moving, cars grounded with random heading, speed and boost |
+
+A goal *terminates* the episode (no future value). Timeouts *truncate* it, and the value of the final state is bootstrapped (see [PPO](#ppo)).
+
+#### `[rewards]`
+
+Each component's weight multiplies its raw value. A weight of `0` removes the component entirely.
+
+| Key | Default | Raw value per step |
+|---|---|---|
+| `goal` | `10.0` | +1 when your team scores, −1 when it concedes |
+| `touch` | `0.5` | 1 on steps where the car touches the ball, plus `touch_height_bonus` × ball height (0 at rest, 1 at the ceiling) |
+| `touch_height_bonus` | `0.0` | (modifier for `touch`) |
+| `vel_to_ball` | `0.05` | Car velocity toward the ball / max car speed, in [−1, 1] |
+| `ball_to_goal` | `0.1` | Ball velocity toward the opponent goal / max ball speed, in [−1, 1] |
+| `face_ball` | `0.01` | Cosine between the car's nose and the direction to the ball |
+| `speed` | `0.0` | Car speed / max car speed |
+| `save_boost` | `0.0` | √(boost / 100) |
+| `boost_pickup` | `0.0` | Boost gained this step / 100 (spending isn't penalized) |
+| `demo` | `0.0` | +1 per demo inflicted, −1 when demoed |
+| `air` | `0.0` | 1 while airborne |
+| `team_spirit` | `0.0` | 0 = each car gets its own reward, 1 = team average |
+| `opp_scale` | `1.0` | Subtracts this × the opponents' mean reward. `1` makes the game zero-sum. |
+
+Team shaping is applied after the weighted sum:
+
+```
+r_i ← (1 − team_spirit)·r_i + team_spirit·mean(own team) − opp_scale·mean(opponents)
+```
+
+With `opp_scale = 1` the mean episode return is 0 by construction, so watch the blue team's return and the goal counts instead.
+
+#### `[ppo]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `steps_per_iter` | `128` | Steps collected **per agent** per iteration. Rollout size = this × agents. |
+| `epochs` | `2` | Passes over each rollout |
+| `minibatch_size` | `16384` | Samples per gradient step |
+| `gamma` | `0.99` | Discount factor |
+| `gae_lambda` | `0.95` | GAE λ |
+| `clip` | `0.2` | PPO ratio clip ε |
+| `ent_coef` | `0.01` | Entropy bonus |
+| `policy_lr`, `value_lr` | `5e-4` | Adam learning rates (β = 0.9 / 0.999, ε = 1e-8) |
+| `max_grad_norm` | `0.5` | Global gradient-norm clip, applied per network |
+| `target_kl` | `0.03` | Stop the remaining epochs when an epoch's mean approx-KL exceeds 1.5 × this. Omit the key to disable. |
+| `policy_hidden`, `value_hidden` | `[512, 512]` | Hidden layer widths |
+| `activation` | `"relu"` | `relu`, `leaky_relu` (slope 0.01) or `tanh` |
+| `normalize_obs` | `true` | Running mean/std normalization of observations, clipped to ±10 |
+| `scale_rewards` | `true` | Divide rewards by the running RMS of discounted returns |
+| `overlap` | `true` | Collect the next rollout while training on this one |
+| `pipeline` | `true` | Step half of the arenas on the CPU while the GPU runs the other half's inference |
+| `cuda_graphs` | `true` | Replay each half-step's inference as one recorded CUDA graph |
+
+Advantages are always normalized to mean 0 and std 1 over the whole rollout.
+
+Sizing example (`configs/soccar_1v1.toml`): 2048 arenas × 2 cars = 4096 agents, and `steps_per_iter = 25` gives 102,400 samples per iteration. `minibatch_size = 25600` then means 4 gradient steps per epoch.
+
+### Output, checkpoints and stopping
+
+Everything is written to `checkpoint_dir`:
+
+| File | Contents |
+|---|---|
+| `policy.mlp`, `value.mlp` | Network shapes, activations and parameters (`rlf_nn::io` format) |
+| `policy.adam`, `value.adam` | Adam first/second moments and step count |
+| `state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
+| `metrics.csv` | One row per iteration (see below) |
+
+Each file is written to a temporary name and then renamed, so a crash never leaves a half-written file.
+
+Resuming requires the network shapes in the config to match the checkpoint. Learning rates and other hyperparameters can be changed between runs.
+
+**Stopping cleanly** (each option finishes the current iteration, saves and exits):
+- Press `q`, `Esc` or `Ctrl+C` in the dashboard (`s` saves without stopping), or
+- create a file named `STOP` in the checkpoint folder. This works without the dashboard too.
+
+### Reading the metrics
+
+The dashboard and the plain-text table show these columns:
+
+| Column | Meaning |
+|---|---|
+| `steps`, `sps` | Total agent steps, and steps per second this iteration |
+| `ep len` | Mean episode length in game seconds |
+| `goals` | Blue–orange goals scored this iteration |
+| `blue` | Blue team's mean episode return (informative under zero-sum rewards) |
+| `entropy` | Policy entropy (the maximum for 90 actions is ln 90 ≈ 4.50) |
+| `kl` | Approximate KL(old ‖ new), E[(r − 1) − ln r] |
+| `clip` | Fraction of samples whose ratio left [1 − ε, 1 + ε] |
+| `v loss` | Value loss, ½·mean((V − target)²) |
+| `expl` | Explained variance of the value net on the rollout (1 = perfect) |
+
+Every 10 iterations a summary line shows collection speed vs training speed and which one is the bottleneck, plus the mean raw value of each reward component per step.
+
+`metrics.csv` contains all of the above plus a timing breakdown: `collect_env_secs` (physics), `collect_nn_secs` (inference), `collect_norm_secs`, `collect_gpu_secs`, `collect_sample_secs`, `train_secs`, gradient norms, epochs run, and one `reward_<name>` column per reward component.
+
+With `overlap` on, the timing breakdown and reward components describe the rollout collected *during* the iteration. The losses, episode stats and explained variance describe the rollout trained on, which was collected one iteration earlier.
+
+---
+
+## Watching a policy: `play`
+
+```sh
+cargo run --release -p play -- [checkpoint_dir] [options]
+```
+
+`play` runs the policy on the CPU (no GPU needed at runtime) and streams the game to `rocketsim-viewer` in real time. It starts the viewer if one isn't already running; set `ROCKETSIM_VIEWER` to point at the executable if it's not on `PATH`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `checkpoint_dir` | `checkpoints/soccar_1v1` | Checkpoint to load |
+| `--mode` | `soccar` | Game mode |
+| `--blue`, `--orange` | `1`, `1` | Team sizes |
+| `--greedy` | off | Take the most likely action instead of sampling |
+| `--speed` | `1.0` | Playback speed |
+| `--tick-skip` | `8` | Should match the training config |
+| `--episode-secs` | `300` | Start a new kickoff after this long |
+| `--reload-secs` | `10` | How often to check the checkpoint for changes |
+| `--meshes` | `collision_meshes` | Mesh folder |
+| `--camera` | `follow1` | `follow1`, `birds`, `director`, `auto1` or `free` |
+
+How it behaves:
+- **Live reload**: when `policy.mlp` changes on disk, the new policy is loaded, so you can watch a training run improve.
+- **Take over a car**: press any driving key in the viewer while following a car, and you drive it. Control returns to the policy 2 s after you stop.
+- **Viewer actions**: *reset* starts a new kickoff, *launch* sends the ball up, *dribble* drops the ball onto your car.
+- After a goal the game runs on for 2 s before the next kickoff. Goals and the score are printed to the terminal.
+
+---
+
+## Benchmarks: `bench`
+
+```sh
+cargo run --release -p bench -- <command> [--key value ...]
+```
+
+| Command | Measures | Options (defaults) |
+|---|---|---|
+| `sim` | Raw RocketSim ticks/s with random controls | `--mode soccar` (also `void`), `--team-size 1`, `--arenas 256`, `--tick-skip 8`, `--seconds 10`, `--threads`, `--meshes` |
+| `env` | Full `EnvPool` steps/s (physics + obs + rewards + resets) | `--mode`, `--team-size 1`, `--arenas 512`, `--seconds 6`, `--threads`, `--meshes` |
+| `nn` | CPU MLP forward / backward / Adam samples/s | `--batch 16384`, `--seconds 3`, `--threads` |
+| `gpu` | GPU MLP forward / forward+backward+Adam samples/s | `--batch 16384`, `--seconds 3` |
+| `contention` | Inference latency while training runs on another stream | none |
+| `kernels` | GEMM throughput at the shapes a training minibatch runs | `--rows 32768`, `--shapes` |
+
+---
+
+## How it works
+
+### Environment
+
+`EnvPool` owns many RocketSim `Arena`s and steps them in parallel with rayon. Agents are numbered arena by arena, blue cars first, and every agent is one row in the batch.
+
+Per step, for each arena:
+1. Each car's action index is mapped to `CarControls` by the `ActionParser`.
+2. The arena advances `tick_skip` physics ticks. Events (ball touches, demos, bumps, boost pickups) are recorded into `GameState`. A goal stops the ticking early.
+3. The `RewardFn` writes one reward per car.
+4. Every `TerminalCondition` is checked; *terminated* wins over *truncated*. On truncation the final observation is saved to `final_obs` for value bootstrapping.
+5. If the episode ended, it is logged (length, returns, scorer) and the arena is reset through the `StateSetter`. Auto-reset means `obs` always holds the observation the agent acts on next.
+
+Each arena gets its own clone of the reward, terminal and setter prototypes (they keep per-episode state) and its own RNG stream forked from the seed. RocketSim's internal RNG is seeded too, so a fixed seed reproduces a run bit for bit.
+
+**Observations** (`DefaultObs`, 360 floats). One layout serves every mode and team size up to 3v3, always from the acting car's team perspective:
+
+| Block | Size |
+|---|---|
+| Mode one-hot | 5 |
+| Ball position, velocity, angular velocity | 9 |
+| Heatseeker target direction, Dropshot charge level and target direction | 3 |
+| Boost pad active flags (padded to 34) | 34 |
+| Dropshot tiles, own side then opponent side (0 / 0.5 / 1) | 140 |
+| Own previous controls | 8 |
+| Self: position, velocity, angular velocity, forward, up, boost, on ground, has flip, demoed, supersonic, then ball position and velocity in the car's local frame | 26 |
+| 2 ally slots + 3 opponent slots: present flag, car features, position and velocity relative to self in the local frame | 5 × 27 |
+
+Orange sees the field rotated 180° about Z, so both teams always attack +Y. Boost pads and Dropshot tiles are reordered to their mirrored partners, so each slot means the same place relative to the car's own goal. Missing slots are zero. Positions and velocities are scaled by 1/2300, angular velocity by 1/π, and boost by 1/100.
+
+**Actions** (`DiscreteActions`, 90 actions). A fixed, de-duplicated table:
+- **Ground (24)**: throttle × steer × handbrake, with boost only at full throttle. Steer doubles as yaw.
+- **Air (66)**: pitch × yaw × roll × jump × boost. A jump uses only pitch and roll, since they set the flip direction. Pure-yaw inputs are left to the ground set. Throttle follows boost so wheels keep driving on contact.
+
+**Game modes**: `ModeInfo` holds per-mode geometry: field extent, floor height, goal targets, the boost pad mirror table and the spawn area. Soccar, Heatseeker and Snowday use the soccar meshes; Hoops and Dropshot have their own.
+
+### PPO
+
+Standard clipped-surrogate PPO (Schulman et al. 2017) with separate policy and value MLPs:
+
+- **Initialization**: orthogonal with gain √2 for hidden layers. The policy output uses gain 0.01, giving a near-uniform initial action distribution; the value output uses 1.0.
+- **Policy loss**: `−mean(min(r·A, clip(r, 1±ε)·A)) − ent_coef·mean(H)`, with gradients derived by hand with respect to the logits. They are checked against finite differences in f64.
+- **Value loss**: `½·mean((V − R)²)`, without value clipping.
+- **GAE**: `A_t = δ_t + γλ(1 − d_t)A_{t+1}` computed backward over the rollout, with returns `R = A + V`.
+- **Truncation**: when an episode is cut by a timeout, `γ·V(final_obs)` is added to the last reward and the step is marked done. This treats the cut as "the future would have been worth V" rather than "the future is worth 0".
+- **Reward scaling**: rewards are divided by the running RMS of each agent's discounted return. RMS rather than std, so a constant reward doesn't divide by ~0.
+- **Observation normalization**: running per-feature mean and std (merged exactly across parallel chunks), applied as `clip((x − μ)/σ, ±10)`.
+- **Early stopping**: after each epoch, if the mean approx-KL is above 1.5 × `target_kl`, the remaining epochs are skipped.
+- **Gradient safety**: each network's gradient is clipped to `max_grad_norm`, and an update with a non-finite gradient norm is skipped entirely. Both happen on the GPU.
+
+### The training loop and its parallelism
+
+The trainer is split into a **`Collector`**, which steps the envs and acts with an inference-only copy of the networks, and a **`Learner`**, which owns the trainable networks and their optimizers.
+
+**Overlap** (`overlap = true`):
+
+```
+iteration k:   ┌ worker thread: collect rollout k+1 (CPU physics + GPU inference) ┐
+               └ main thread:   train on rollout k (GPU)                           ┘
+               then sync the collector's network copy from the learner
+```
+
+An iteration costs max(collect, train) instead of their sum. Rollout k+1 is collected by the policy from before update k. That is valid for PPO because the stored log-probabilities come from the policy that actually acted, which is exactly what the importance ratio needs.
+
+**Pipelining** (`pipeline = true`) splits the arenas into halves A and B at an arena boundary:
+
+```
+GPU:  infer A │ infer B  │ infer A  │ infer B  │ ...
+CPU:          │ step A   │ step B   │ step A   │ ...
+```
+
+While the CPU steps one half with its fresh actions, the GPU computes the other half's actions.
+
+**Per step on the GPU** (a single host wait per half-step):
+1. Raw observations are copied into pinned memory and uploaded by DMA, together with the current normalization mean and 1/std.
+2. A kernel normalizes them straight into the GPU rollout buffer.
+3. The policy forward pass runs.
+4. A kernel samples the actions with per-agent xoshiro256++ streams (the same generator as the CPU) and writes actions and log-probs into the rollout.
+5. Only the actions are downloaded, into pinned memory.
+
+With `cuda_graphs = true`, steps 1–5 for each half are recorded once (on the second run, when every buffer has its final size) and replayed as a single graph launch instead of ~14 separate submissions. If capture fails, the trainer notes it and falls back to normal launches.
+
+**After collection**, the value net runs once over the whole rollout in 16k-row chunks. That is more efficient than a small forward every step, and gives the same result because the parameters don't change during collection. GAE and advantage normalization then run on the CPU.
+
+**Training** never copies observations back to the host. Each minibatch is gathered on the GPU from the rollout using a shuffled index buffer. Then the forward pass, loss kernel, backward pass, gradient-norm/clip/finite gate and Adam step are all queued without waiting. The per-minibatch statistics are downloaded once per epoch, and that is also where the KL early stop is checked.
+
+**GPU scheduling**: every OS thread gets its own non-blocking CUDA stream, so collection and training run concurrently on the GPU. While both are active, the collector uses high-priority streams and the learner submits in finer-grained chunks, so latency-bound inference isn't stuck behind a long training queue.
+
+### Neural networks and CUDA
+
+**`rlf-nn` (CPU)**: an MLP whose parameters live in one flat buffer (per layer: `W` row-major `out × in`, then `b`), so the optimizer, clipping and checkpoints each work on a single slice. The backward pass is written by hand. Activation derivatives are computed from the outputs (valid for ReLU, LeakyReLU and tanh). The GEMM is a parallel, FMA-based kernel. The CPU path is used by `play`, by tests as the reference, and by `bench nn`.
+
+**`rlf-cuda` (GPU)**:
+- `driver.rs`: minimal hand-written CUDA driver API bindings (context, module, memory, streams, launches, graph capture). There is no `cudarc` or CUDA runtime dependency. `DeviceBuffer<T>` (4-byte elements) and pinned `HostBuffer<T>` provide synchronous and explicitly-unsafe async transfers.
+- `kernels/nn.cu`: tiled GEMM in all four transpose layouts, with 64×64 tiles at 256 threads and wide 128×128 tiles at 512 threads for wide layers. There is a deterministic split-k reduction for long inner dimensions, and fused epilogues (bias + activation in the forward; activation derivative + bias-gradient column sums in the backward). It also contains the elementwise, reduction, Adam, PPO loss, normalization and sampling kernels.
+- `GpuMlp`: the same parameter layout and math as `rlf_nn::Mlp`, with device-resident activations for backprop.
+
+### Numerical precision
+
+Everything is f32, with the error controlled rather than ignored:
+- Sums use `CompSum`, a double-word compensated sum, on both CPU and GPU. Reductions run in a fixed order, so results are deterministic.
+- GAE uses one fused multiply-add per step. Because γλ < 1, earlier errors are damped, so the error stays at a few ulps regardless of rollout length.
+- Log-softmax subtracts the max and sums compensated, so it is accurate for any logit range. Sampling scales the uniform draw by the actual probability total, so inverse-CDF sampling is exact even when probabilities sum to 1 ± ε.
+- GPU kernels that must match the CPU use explicit `_rn` intrinsics. Normalization, sampling, Adam and gradient clipping are bit-identical to their CPU counterparts, which is verified by tests.
+
+---
+
+## Extending
+
+The environment is assembled from trait objects in `EnvComponents`:
+
+```rust
+let components = EnvComponents {
+    obs: Arc::new(DefaultObs),
+    actions: Arc::new(DiscreteActions::new()),
+    reward: Box::new(CombinedReward::new(vec![
+        (Box::new(GoalReward::default()), 10.0),
+        (Box::new(MyReward), 0.2),
+    ]).with_team_shaping(0.0, 1.0)),
+    terminals: vec![Box::new(GoalScored), Box::new(Timeout::new(4500))],
+    setter: Box::new(KickoffSetter),
+};
+let pool = EnvPool::new(&configs, components, "collision_meshes", seed)?;
+let mut trainer = Trainer::new(pool, PpoConfig::default(), &Gpu::new(0)?);
+loop { let stats = trainer.iterate(); /* ... */ }
+```
+
+**Custom reward**: implement `RewardFn` on a `Clone` type. Each arena gets its own clone, so per-episode state (like `prev` in `BoostPickupReward`) is safe.
+
+```rust
+#[derive(Clone, Default)]
+struct MyReward;
+impl RewardFn for MyReward {
+    fn name(&self) -> &str { "mine" }                    // column name in logs/CSV
+    fn reset(&mut self, state: &GameState, info: &ModeInfo) {}
+    fn compute(&mut self, state: &GameState, info: &ModeInfo, out: &mut [f32]) {
+        for (o, car) in out.iter_mut().zip(&state.cars) { /* one value per car */ }
+    }
+}
+```
+
+The other extension points follow the same pattern:
+
+| Trait | Implement | Built-ins |
+|---|---|---|
+| `ObsBuilder` | `obs_dim`, `build(state, info, car, out)` | `DefaultObs` |
+| `ActionParser` | `num_actions`, `parse(action, state, car)` | `DiscreteActions` |
+| `TerminalCondition` | `reset`, `check → Option<Done::{Terminated, Truncated}>` | `GoalScored`, `Timeout`, `NoTouchTimeout` |
+| `StateSetter` | `reset(arena, info, rng)` | `KickoffSetter`, `RandomSetter`, `WeightedSetter` |
+
+Changing the observation or action space changes the network's input or output size, so it needs a fresh run (or a new `checkpoint_dir`). The `train` binary currently wires up `DefaultObs`, `DiscreteActions` and the reward components listed above. New components must be added to `apps/train/src/main.rs` (`build_reward` and the `Rewards` struct) to be configurable from TOML.
+
+**Non-Rocket-League environments**: the trainer is generic over the `VecEnv` trait (batched step with auto-reset). Implementing `split_point` and `step_range` is optional and enables pipelining. `rlf_ppo::cartpole::CartPole` is a complete, minimal example.
+
+---
+
+## Testing
+
+```sh
+cargo test --release            # everything
+cargo test -p rlf-nn            # CPU-only crates
+cargo test -p rlf-ppo --test learn -- --nocapture   # watch PPO learn CartPole
+```
+
+| Suite | What it checks | Needs |
+|---|---|---|
+| `nn/tests/precision.rs` | GEMM and MLP forward/backward against an f64 reference and finite differences, long-K precision, orthogonal init, Adam formula, bit-exact checkpoint round trip | — |
+| `cuda/tests/parity.rs` | Every GEMM layout and tile size against f64; GPU MLP vs CPU; fused epilogue = separate passes; determinism; Adam, gradient norm and clipping bit-identical to the CPU; stream cleanup | GPU |
+| `env/tests/env.rs` | Action table validity, pad mirror involution, mirrored goals, team-symmetric kickoff observations, goal detection and attribution, truncation with `final_obs`, same seed gives a bit-identical run, zero-sum shaping, finite observations in every mode | meshes in `collision_meshes/` |
+| `ppo/tests/gpu_collect.rs`, `gpu_loss.rs` | GPU normalization and sampling bit-identical to the CPU (including the RNG stream advancing identically); GPU loss stats and gradients equal the CPU's | GPU |
+| `ppo/tests/learn.rs` | PPO solves CartPole (mean episode length ≥ 450) plain, with overlap, and with overlap + pipeline; checkpoint round trip restores the policy exactly; CUDA graphs don't change results | GPU |
+| unit tests in `ppo` | Policy-loss gradient vs finite differences, GAE vs direct sum, log-softmax extremes, sampling frequencies | — |
+
+GPU tests print a note and pass when no CUDA device is available. Building them still requires the CUDA toolkit.
+
+---
+
+## Known limitations
+
+- **CUDA only**: training needs an NVIDIA GPU. `play` runs on the CPU but still links `rlf-cuda` through `rlf-ppo`, so it needs the CUDA toolkit to build.
+- **Discrete actions, MLPs only**: no continuous actions, recurrent policies or attention over cars.
+- **Single shared policy**: every agent and team uses the same, current policy. There is no opponent pool or self-play against past versions.
+- **Resuming isn't bit-reproducible**: network, optimizer and normalization state are restored, but RNG streams and the reward scaler's per-agent running returns are not.
+- **Checkpoint set**: each file is replaced atomically, but not the set of files as a whole. A crash during a save can leave files from two consecutive iterations.
+- **`target-cpu=native`** binaries are tied to the CPU family they were built on.
