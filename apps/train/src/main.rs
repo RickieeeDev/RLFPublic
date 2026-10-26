@@ -3,9 +3,10 @@
 //!   train <config.toml>
 //!
 //! Saves a checkpoint every `checkpoint_every` iterations (and on exit via a STOP file in the
-//! checkpoint folder), and appends one row per iteration to metrics.csv there.
+//! checkpoint folder). Metrics go to Weights & Biases when `[wandb]` is enabled.
 
 mod tui;
+mod wandb;
 
 use rlf_cuda::Gpu;
 use rlf_env::reward::*;
@@ -13,8 +14,7 @@ use rlf_env::*;
 use rlf_nn::Activation;
 use rlf_ppo::{IterStats, PpoConfig, Trainer};
 use serde::Deserialize;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -47,6 +47,8 @@ struct Config {
     rewards: Rewards,
     #[serde(default)]
     ppo: Ppo,
+    #[serde(default)]
+    wandb: wandb::WandbConfig,
 }
 
 fn default_tui_fps() -> f32 {
@@ -94,22 +96,55 @@ impl Default for Episodes {
     }
 }
 
+/// One reward's setting: a plain weight (`touch = 10.0`, team shaping from `team_spirit` /
+/// `opp_scale` in [rewards]), or its own shaping as `[weight, team_spirit, opp_scale]`
+/// (`touch = [10.0, 0.3, 0.5]`)
+#[derive(Clone, Copy)]
+struct RewardSpec {
+    weight: f32,
+    shaping: Option<TeamShaping>,
+}
+
+impl RewardSpec {
+    const fn weight(weight: f32) -> Self {
+        Self { weight, shaping: None }
+    }
+}
+
+impl<'de> Deserialize<'de> for RewardSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Weight(f32),
+            Shaped(Vec<f32>),
+        }
+        let msg = "a weight (touch = 10.0) or [weight, team_spirit, opp_scale] (touch = [10.0, 0.3, 0.5])";
+        match Raw::deserialize(d).map_err(|_| serde::de::Error::custom(format!("expected {msg}")))? {
+            Raw::Weight(weight) => Ok(Self::weight(weight)),
+            Raw::Shaped(v) if v.len() == 3 => Ok(Self { weight: v[0], shaping: Some(TeamShaping::new(v[1], v[2])) }),
+            Raw::Shaped(v) => Err(serde::de::Error::custom(format!("got {} numbers, expected {msg}", v.len()))),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Rewards {
+    /// Default team shaping, for rewards given as a plain weight
     team_spirit: f32,
     opp_scale: f32,
-    goal: f32,
-    touch: f32,
+    goal: RewardSpec,
+    touch: RewardSpec,
     touch_height_bonus: f32,
-    vel_to_ball: f32,
-    ball_to_goal: f32,
-    face_ball: f32,
-    speed: f32,
-    save_boost: f32,
-    boost_pickup: f32,
-    demo: f32,
-    air: f32,
+    vel_to_ball: RewardSpec,
+    ball_to_goal: RewardSpec,
+    face_ball: RewardSpec,
+    speed: RewardSpec,
+    save_boost: RewardSpec,
+    boost_pickup: RewardSpec,
+    demo: RewardSpec,
+    air: RewardSpec,
 }
 
 impl Default for Rewards {
@@ -117,17 +152,17 @@ impl Default for Rewards {
         Self {
             team_spirit: 0.0,
             opp_scale: 1.0,
-            goal: 10.0,
-            touch: 0.5,
+            goal: RewardSpec::weight(10.0),
+            touch: RewardSpec::weight(0.5),
             touch_height_bonus: 0.0,
-            vel_to_ball: 0.05,
-            ball_to_goal: 0.1,
-            face_ball: 0.01,
-            speed: 0.0,
-            save_boost: 0.0,
-            boost_pickup: 0.0,
-            demo: 0.0,
-            air: 0.0,
+            vel_to_ball: RewardSpec::weight(0.05),
+            ball_to_goal: RewardSpec::weight(0.1),
+            face_ball: RewardSpec::weight(0.01),
+            speed: RewardSpec::weight(0.0),
+            save_boost: RewardSpec::weight(0.0),
+            boost_pickup: RewardSpec::weight(0.0),
+            demo: RewardSpec::weight(0.0),
+            air: RewardSpec::weight(0.0),
         }
     }
 }
@@ -198,10 +233,10 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 fn build_reward(r: &Rewards) -> CombinedReward {
-    let mut parts: Vec<(Box<dyn RewardFn>, f32)> = Vec::new();
-    let mut add = |w: f32, f: Box<dyn RewardFn>| {
-        if w != 0.0 {
-            parts.push((f, w));
+    let mut parts: Vec<(RewardSpec, Box<dyn RewardFn>)> = Vec::new();
+    let mut add = |spec: RewardSpec, f: Box<dyn RewardFn>| {
+        if spec.weight != 0.0 {
+            parts.push((spec, f));
         }
     };
     add(r.goal, Box::new(GoalReward::default()));
@@ -214,7 +249,8 @@ fn build_reward(r: &Rewards) -> CombinedReward {
     add(r.boost_pickup, Box::new(BoostPickupReward::default()));
     add(r.demo, Box::new(DemoReward::default()));
     add(r.air, Box::new(AirReward));
-    CombinedReward::new(parts).with_team_shaping(r.team_spirit, r.opp_scale)
+    let combined = CombinedReward::new(Vec::new()).with_team_shaping(r.team_spirit, r.opp_scale);
+    parts.into_iter().fold(combined, |c, (spec, f)| c.with_part(f, spec.weight, spec.shaping))
 }
 
 fn parse_activation(s: &str) -> Activation {
@@ -224,10 +260,6 @@ fn parse_activation(s: &str) -> Activation {
         "tanh" => Activation::Tanh,
         _ => fail(format!("unknown activation '{s}' (relu, leaky_relu, tanh)")),
     }
-}
-
-fn opt(v: Option<f32>, prec: usize) -> String {
-    v.map_or("-".into(), |x| format!("{x:.prec$}"))
 }
 
 /// 12345678 -> "12.35M", 259000 -> "259k"
@@ -311,52 +343,6 @@ fn summary(window: &[IterStats], elapsed: f32, total_steps: u64) -> String {
     out
 }
 
-fn append_csv(path: &Path, s: &IterStats) {
-    let new = !path.exists();
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
-    if new {
-        let mut h = String::from("iteration,total_steps,sps,collect_sps,consume_sps,iter_secs,collect_secs,collect_env_secs,collect_nn_secs,collect_norm_secs,collect_gpu_secs,collect_sample_secs,train_secs,episodes,mean_return,blue_return,mean_length,goals_blue,goals_orange,policy_loss,entropy,approx_kl,clip_frac,value_loss,explained_variance,epochs");
-        for (name, _) in &s.reward_components {
-            h.push_str(&format!(",reward_{name}"));
-        }
-        let _ = writeln!(f, "{h}");
-    }
-    let (collect_sps, consume_sps, sps) = speeds(s);
-    let mut row = format!(
-        "{},{},{:.0},{:.0},{:.0},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-        s.iteration,
-        s.total_steps,
-        sps,
-        collect_sps,
-        consume_sps,
-        s.iter_secs,
-        s.collect_secs,
-        s.collect_env_secs,
-        s.collect_infer_secs,
-        s.collect_norm_secs,
-        s.collect_gpu_secs,
-        s.collect_sample_secs,
-        s.train_secs,
-        s.episodes,
-        opt(s.mean_episode_return, 5),
-        opt(s.mean_blue_return, 5),
-        opt(s.mean_episode_length, 1),
-        s.goals_blue,
-        s.goals_orange,
-        s.policy.loss,
-        s.policy.entropy,
-        s.policy.approx_kl,
-        s.policy.clip_frac,
-        s.value_loss,
-        s.explained_variance,
-        s.epochs_run
-    );
-    for (_, v) in &s.reward_components {
-        row.push_str(&format!(",{v}"));
-    }
-    let _ = writeln!(f, "{row}");
-}
-
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| fail("usage: train <config.toml>"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
@@ -434,7 +420,8 @@ fn main() {
     let mut trainer = Trainer::new(pool, ppo, &gpu);
     let ckpt = PathBuf::from(&cfg.checkpoint_dir);
     let mut startup = Vec::new();
-    if cfg.resume && rlf_ppo::checkpoint::has_checkpoint(&ckpt) {
+    let resumed = cfg.resume && rlf_ppo::checkpoint::has_checkpoint(&ckpt);
+    if resumed {
         let notes = trainer.load(&ckpt).unwrap_or_else(|e| fail(format!("resuming from {}: {e}", ckpt.display())));
         startup.push(format!("resumed {} at iteration {} ({} steps)", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32)));
         startup.extend(notes.into_iter().map(|n| format!("note: {n}")));
@@ -443,9 +430,31 @@ fn main() {
     }
     std::fs::create_dir_all(&ckpt).unwrap_or_else(|e| fail(e));
     let stop = ckpt.join("STOP");
-    let csv = ckpt.join("metrics.csv");
     let steps_per_iter = trainer.cfg.steps_per_iter * n_agents;
     startup.push(format!("seed {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)"));
+
+    let mut wb = None;
+    if cfg.wandb.enabled {
+        // The whole config file, plus what it resolved to
+        let mut run_config = toml::from_str::<toml::Value>(&text).ok().and_then(|v| serde_json::to_value(v).ok()).unwrap_or_default();
+        if let Some(obj) = run_config.as_object_mut() {
+            obj.insert(
+                "resolved".into(),
+                serde_json::json!({
+                    "seed": seed, "agents": n_agents, "arenas": n_envs, "obs_dim": obs_dim, "actions": n_actions,
+                    "steps_per_iter": steps_per_iter, "gpu": gpu.name,
+                    "policy_dims": trainer.learner.policy.mlp.dims(), "value_dims": trainer.learner.value.mlp.dims(),
+                }),
+            );
+        }
+        match wandb::Wandb::start(&cfg.wandb, &ckpt, resumed, cfg.tick_skip, run_config) {
+            Ok((w, info)) => {
+                startup.push(info);
+                wb = Some(w);
+            }
+            Err(e) => startup.push(format!("wandb off: {e}")),
+        }
+    }
 
     let use_tui = cfg.tui && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let controls = Arc::new(tui::Controls::default());
@@ -508,7 +517,12 @@ fn main() {
     let mut rows = 0u64;
     loop {
         let s = trainer.iterate();
-        append_csv(&csv, &s);
+        if let Some(note) = wb.as_mut().and_then(|w| w.log(&s)) {
+            match &ui {
+                Some(ui) => ui.log(note),
+                None => println!("  note: {note}"),
+            }
+        }
         let stopping = stop.exists() || controls.stop.load(std::sync::atomic::Ordering::Relaxed);
         let save_now = controls.save_now.swap(false, std::sync::atomic::Ordering::Relaxed);
         let mut saved = false;
@@ -549,9 +563,28 @@ fn main() {
             if let Some(ui) = ui {
                 ui.finish();
             }
+            if let Some(w) = wb {
+                println!("wandb: uploading the last metrics...");
+                w.finish();
+            }
             println!("saved to {} at iteration {} ({} steps), exiting", ckpt.display(), trainer.iteration, si(trainer.total_steps as f32));
             break;
         }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewards_accept_a_weight_or_weight_with_shaping() {
+        let r: Rewards = toml::from_str("opp_scale = 1.0
+goal = 250
+touch = [10.0, 0.3, 0.5]").unwrap();
+        assert_eq!((r.goal.weight, r.goal.shaping), (250.0, None));
+        assert_eq!((r.touch.weight, r.touch.shaping), (10.0, Some(TeamShaping::new(0.3, 0.5))));
+        let err = toml::from_str::<Rewards>("touch = [10.0, 0.3]").err().expect("two numbers must be rejected").to_string();
+        assert!(err.contains("[weight, team_spirit, opp_scale]"), "{err}");
+    }
+}

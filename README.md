@@ -141,7 +141,7 @@ Unknown keys are an error, so typos don't fail silently. Every section except `[
 |---|---|---|
 | `seed` | `-1` | `-1` picks a fresh random seed each run. `0` or more gives a fixed, reproducible run. |
 | `meshes` | `"collision_meshes"` | Collision mesh folder |
-| `checkpoint_dir` | (required) | Where checkpoints and `metrics.csv` go |
+| `checkpoint_dir` | (required) | Where checkpoints go |
 | `checkpoint_every` | `20` | Save every N iterations |
 | `resume` | `true` | Continue from `checkpoint_dir` if it contains a checkpoint |
 | `tick_skip` | `8` | Physics ticks (120 Hz) per decision. `8` gives 15 decisions/s, `6` gives 20/s. |
@@ -203,16 +203,27 @@ Each component's weight multiplies its raw value. A weight of `0` removes the co
 | `boost_pickup` | `0.0` | Boost gained this step / 100 (spending isn't penalized) |
 | `demo` | `0.0` | +1 per demo inflicted, −1 when demoed |
 | `air` | `0.0` | 1 while airborne |
-| `team_spirit` | `0.0` | 0 = each car gets its own reward, 1 = team average |
-| `opp_scale` | `1.0` | Subtracts this × the opponents' mean reward. `1` makes the game zero-sum. |
+| `team_spirit` | `0.0` | Default team spirit: 0 = each car gets its own reward, 1 = team average |
+| `opp_scale` | `1.0` | Default opponent penalty: subtracts this × the opponents' mean reward. `1` makes a reward zero-sum. |
 
-Team shaping is applied after the weighted sum:
+Team shaping is applied to each reward component on its own, before weighting:
 
 ```
 r_i ← (1 − team_spirit)·r_i + team_spirit·mean(own team) − opp_scale·mean(opponents)
 ```
 
-With `opp_scale = 1` the mean episode return is 0 by construction, so watch the blue team's return and the goal counts instead.
+A reward given as a plain weight (`touch = 10.0`) uses the default `team_spirit` and `opp_scale` above. To give a reward its own shaping, write `[weight, team_spirit, opp_scale]`:
+
+```toml
+[rewards]
+team_spirit = 0.0
+opp_scale = 0.0            # by default, rewards are not zero-sum...
+goal = [250.0, 0.0, 1.0]   # ...but goals are fully zero-sum
+touch = [10.0, 0.3, 0.5]   # 30% shared with the team, half of the opponents' touch reward subtracted
+vel_to_ball = 2.0          # own reward only (the defaults)
+```
+
+When every reward is zero-sum (`opp_scale = 1`), the mean episode return is 0 by construction, so watch the blue team's return and the goal counts instead.
 
 #### `[ppo]`
 
@@ -246,12 +257,15 @@ Everything is written to `checkpoint_dir`:
 
 | File | Contents |
 |---|---|
-| `policy.mlp`, `value.mlp` | Network shapes, activations and parameters (`rlf_nn::io` format) |
-| `policy.adam`, `value.adam` | Adam first/second moments and step count |
-| `state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
-| `metrics.csv` | One row per iteration (see below) |
+| `snapshots/<iteration>-<id>/` | One complete checkpoint per save (the newest 2 are kept): |
+| &nbsp;&nbsp;`policy.mlp`, `value.mlp` | Network shapes, activations and parameters (`rlf_nn::io` format) |
+| &nbsp;&nbsp;`policy.adam`, `value.adam` | Adam first/second moments and step count |
+| &nbsp;&nbsp;`state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
+| &nbsp;&nbsp;`rng.bin` | Random-stream states (sampling, shuffling), so a resumed run continues them |
+| `latest` | Name of the newest complete snapshot |
+| `wandb_run_id`, `wandb_bridge.*`, `wandb/` | Weights & Biases run id, bridge script and its log, local wandb files |
 
-Each file is written to a temporary name and then renamed, so a crash never leaves a half-written file.
+A save writes a whole new snapshot folder first and only then switches `latest` to it (written to a temporary name and renamed), so a crash mid-save leaves the previous snapshot in use. Older checkpoints with the files directly in `checkpoint_dir` still load.
 
 Resuming requires the network shapes in the config to match the checkpoint. Learning rates and other hyperparameters can be changed between runs.
 
@@ -277,9 +291,23 @@ The dashboard and the plain-text table show these columns:
 
 Every 10 iterations a summary line shows collection speed vs training speed and which one is the bottleneck, plus the mean raw value of each reward component per step.
 
-`metrics.csv` contains all of the above plus a timing breakdown: `collect_env_secs` (physics), `collect_nn_secs` (inference), `collect_norm_secs`, `collect_gpu_secs`, `collect_sample_secs`, `train_secs`, gradient norms, epochs run, and one `reward_<name>` column per reward component.
+With `overlap` on, the speeds and timings describe the work done *during* the iteration. Everything else (episodes, goals, returns, reward components, losses, explained variance) describes the rollout trained on, which was collected one iteration earlier.
 
-With `overlap` on, the timing breakdown and reward components describe the rollout collected *during* the iteration. The losses, episode stats and explained variance describe the rollout trained on, which was collected one iteration earlier.
+### Weights & Biases
+
+With `[wandb] enabled = true`, the train app starts a small Python bridge (`wandb_bridge.py`, written to the checkpoint folder) that logs through the official `wandb` package (`python -m pip install wandb`, then `wandb login` once). Training never waits for it: if wandb falls behind, points are dropped, and if the bridge stops, training continues without it. A resumed run continues the same wandb run.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Log to Weights & Biases |
+| `project` | `"rlf"` | wandb project |
+| `entity` | `""` | Team or user name (empty = your default) |
+| `name` | `""` | Run name (empty = the checkpoint folder's name) |
+| `group`, `tags` | `""`, `[]` | Run group and tags |
+| `python` | `"python"` | Python executable that has the `wandb` package |
+| `log_every` | `1` | One point per N iterations: episodes and goals are added up, everything else averaged |
+
+Logged per point, with total steps as the x-axis: `speed/` (sps, collection and training speed), `time/` (iteration, collection, physics, inference, training), `game/` (episodes, goals per team, mean and blue return, episode length in seconds), `learn/` (policy and value loss, entropy, approx KL, clip fraction, explained variance, gradient norms, epochs run) and `reward/<name>` per reward component. The run config holds the whole config file plus resolved values (seed, agents, network sizes, GPU).
 
 ---
 

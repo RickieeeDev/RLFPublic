@@ -15,7 +15,7 @@ pub use action::{ActionParser, DiscreteActions};
 pub use mode::{MODES, ModeInfo, init_meshes, mirror, mode_index, parse_mode};
 pub use obs::{DefaultObs, ObsBuilder};
 pub use pool::{EnvComponents, EnvConfig, EnvPool, EpisodeInfo, StepBuffers};
-pub use reward::{CombinedReward, RewardFn, RewardStats};
+pub use reward::{CombinedReward, RewardFn, RewardStats, TeamShaping};
 pub use setter::{KickoffSetter, RandomSetter, StateSetter, WeightedSetter};
 pub use state::{BallData, CarData, GameState};
 pub use terminal::{Done, GoalScored, NoTouchTimeout, TerminalCondition, Timeout};

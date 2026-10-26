@@ -1,7 +1,7 @@
 //! Environment layer tests. They need the soccar collision meshes in <workspace>/collision_meshes.
 
 use rlf_common::Rng;
-use rlf_env::reward::{BallToGoalReward, GoalReward, TouchBallReward, VelocityToBallReward};
+use rlf_env::reward::{BallToGoalReward, FaceBallReward, GoalReward, TouchBallReward, VelocityToBallReward};
 use rlf_env::*;
 use rocketsim::{Arena, Vec3A};
 use std::sync::Arc;
@@ -244,4 +244,35 @@ fn random_play_gives_finite_obs_everywhere() {
     }
     println!("{} agents, obs dim {}, {episodes} episodes, {goals} goals", pool.num_agents(), pool.obs_dim());
     assert!(episodes > 0);
+}
+
+/// Each component's own shaping: (A zero-sum with team spirit) + (B unshaped) equals the two
+/// rewards run separately, step for step (same seed and actions, so the same states)
+#[test]
+fn per_component_shaping_equals_separate_rewards() {
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    let shaped = TeamShaping::new(0.3, 0.5);
+    let run = |reward: CombinedReward| {
+        let comps = components(Box::new(reward), vec![Box::new(Timeout::new(40))], Box::new(RandomSetter::default()));
+        let mut pool = EnvPool::new(&[EnvConfig::new(GameMode::Soccar, 2, 2)], comps, MESHES, 5).unwrap();
+        let mut buf = pool.new_buffers();
+        pool.reset(&mut buf.obs);
+        let mut rng = Rng::new(4);
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            let actions: Vec<u32> = (0..4).map(|_| rng.below(pool.num_actions() as u64) as u32).collect();
+            pool.step(&actions, &mut buf);
+            out.extend_from_slice(&buf.rewards);
+        }
+        out
+    };
+    let mixed = run(CombinedReward::new(Vec::new()).with_part(Box::new(VelocityToBallReward), 2.0, Some(shaped)).with_part(Box::new(FaceBallReward), 0.5, None));
+    let a = run(CombinedReward::new(vec![(Box::new(VelocityToBallReward), 2.0)]).with_team_shaping(0.3, 0.5));
+    let b = run(CombinedReward::new(vec![(Box::new(FaceBallReward), 0.5)]));
+    for (k, ((m, x), y)) in mixed.iter().zip(&a).zip(&b).enumerate() {
+        assert!((m - (x + y)).abs() <= 1e-6 * (1.0 + m.abs()), "step/agent {k}: {m} vs {x} + {y}");
+    }
+    // The shaped part really is shaped: unshaped A differs
+    let plain = run(CombinedReward::new(vec![(Box::new(VelocityToBallReward), 2.0)]));
+    assert!(plain.iter().zip(&a).any(|(p, s)| (p - s).abs() > 1e-3));
 }
