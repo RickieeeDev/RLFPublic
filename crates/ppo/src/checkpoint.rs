@@ -275,6 +275,16 @@ mod trainer_io {
             if policy.dims() != self.learner.policy_dims() || value.dims() != self.learner.value_dims() {
                 return Err(bad("checkpoint network shapes differ from the current config"));
             }
+            // The parameters only mean something under the activations they were trained with
+            let expected = |net: &crate::net::Net| self.learner.shared.as_ref().map_or(net.mlp.hidden_act, |s| s.mlp.hidden_act);
+            for (file, loaded, net) in [("policy", &policy, &self.learner.policy), ("value", &value, &self.learner.value)] {
+                if (loaded.num_layers() > 1 && loaded.hidden_act != expected(net)) || loaded.output_act != net.mlp.output_act {
+                    return Err(bad(&format!(
+                        "the checkpoint's {file} network uses activation {:?} (output {:?}), the config {:?}: set activation to match, or use a new checkpoint_dir",
+                        loaded.hidden_act, loaded.output_act, expected(net)
+                    )));
+                }
+            }
             // With shared layers, the trainable parts are the shared layers and what follows them
             let shared_file = snap.join("shared.mlp");
             let (shared, policy, value) = match (&self.learner.shared, shared_file.exists()) {

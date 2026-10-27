@@ -90,6 +90,21 @@ fn normalization_mismatch_is_an_error() {
 }
 
 #[test]
+fn activation_mismatch_is_an_error() {
+    let Some(g) = gpu() else { return };
+    for shared_hidden in [vec![], vec![16]] {
+        let dir = tmp(&format!("act_{}", shared_hidden.len()));
+        let mut t = Trainer::new(CartPole::new(16, 1), PpoConfig { shared_hidden: shared_hidden.clone(), ..cfg(1, true) }, &g);
+        t.iterate();
+        t.save(&dir).unwrap();
+        let mut u = Trainer::new(CartPole::new(16, 2), PpoConfig { shared_hidden, activation: rlf_nn::Activation::Tanh, ..cfg(2, true) }, &g);
+        let err = u.load(&dir).expect_err("a different activation must not load");
+        assert!(err.to_string().contains("activation"), "unhelpful error: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
 fn random_streams_resume_where_they_left_off() {
     let Some(g) = gpu() else { return };
     let dir = tmp("rng");

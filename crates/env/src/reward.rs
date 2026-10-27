@@ -354,7 +354,8 @@ impl RewardFn for SaveBoostReward {
     }
 }
 
-/// Boost gained this step / 100 (pickups only, spending is not penalized)
+/// Boost gained this step / 100 (pickups only, spending is not penalized). Only steps with a pad
+/// pickup event count, so the boost a demoed car respawns with is not rewarded.
 #[derive(Clone, Debug, Default)]
 pub struct BoostPickupReward {
     prev: Vec<f32>,
@@ -370,7 +371,9 @@ impl RewardFn for BoostPickupReward {
     fn compute(&mut self, state: &GameState, _: &ModeInfo, out: &mut [f32]) {
         self.prev.resize(state.num_cars(), 0.0);
         for ((o, c), p) in out.iter_mut().zip(&state.cars).zip(&mut self.prev) {
-            *o = (c.boost - *p).max(0.0) / 100.0;
+            if c.boost_pickups > 0 {
+                *o = (c.boost - *p).max(0.0) / 100.0;
+            }
             *p = c.boost;
         }
     }
