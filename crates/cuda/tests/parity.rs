@@ -101,7 +101,9 @@ fn gemm_preserves_ordered_f32_bits() {
     // k < 512 keeps these on the unsplit path, independent of the GPU's SM count.
     let shapes = [(1, 1, 0), (3, 5, 1), (17, 13, 15), (17, 13, 16), (129, 65, 17), (35, 36, 32),
         (129, 65, 47), (129, 65, 48), (129, 65, 49), (19, 16, 127), (129, 65, 128), (33, 1024, 129),
-        (33, 65, 255), (33, 65, 256), (67, 132, 257), (33, 65, 511)];
+        (33, 65, 255), (33, 65, 256), (67, 132, 257), (33, 65, 511),
+        // Aligned Tn async staging: one tile, partial next tile, buffer reuse, and fold tails.
+        (4, 4, 1), (128, 64, 16), (132, 68, 17), (132, 68, 49), (132, 132, 257)];
     let guard = f32::from_bits(0x4a55aa55);
     for layout in [Layout::Nt, Layout::Nn, Layout::Tn, Layout::Tt] {
         for (m, n, k) in shapes {
@@ -145,6 +147,99 @@ fn gemm_preserves_ordered_f32_bits() {
                 }
                 assert!(got[..offset].iter().chain(&got[offset + m * n..]).all(|v| v.to_bits() == guard.to_bits()), "output guard overwritten");
             }
+        }
+    }
+}
+
+/// Check both direct-copy and original register-staged Tn against ordered CPU arithmetic.
+/// Includes split-K reduction, not just dispatch or agreement between two device paths.
+/// Run with RLF_GEMM_WIDE=0/1/2 to exercise every async kernel's thread geometry.
+#[test]
+fn tn_async_staging_matches_register_staging_bits() {
+    let Some(g) = gpu() else { return };
+    let mut scratch = Scratch::new(&g);
+    let mut rng = Rng::new(53);
+    let guard = f32::from_bits(0x4a55aa55);
+    let upload = |data: &[f32], offset: usize| {
+        let mut padded = vec![guard; offset];
+        padded.extend_from_slice(data);
+        padded.extend_from_slice(&[guard; 4]);
+        DeviceBuffer::from_slice(&g, &padded)
+    };
+    let shapes = [
+        (4, 4, 0), (4, 4, 1), (4, 4, 15), (128, 64, 16),
+        (132, 68, 17), (132, 132, 31), (132, 68, 48), (132, 68, 49),
+        (132, 132, 257), (12, 20, 8193),
+        // Non-vector row strides must retain the scalar/register fallback.
+        (131, 68, 49), (132, 67, 49), (13, 19, 8193),
+    ];
+    for (m, n, k) in shapes {
+        let a = rand_vec(&mut rng, m * k, 1.0);
+        let b = rand_vec(&mut rng, n * k, 1.0);
+        let bias_host = rand_vec(&mut rng, n, 0.1);
+        let bias = DeviceBuffer::from_slice(&g, &bias_host);
+        let c0 = rand_vec(&mut rng, m * n, 0.1);
+        // Long cases deliberately occupy one output tile for all three geometries, so
+        // their split count depends only on SM count, not the tile-selection environment.
+        let k_chunk = if k < 512 {
+            k.max(1)
+        } else {
+            assert!(m <= 128 && n <= 64);
+            let requested_splits = (8 * g.sm_count as usize).max(k.div_ceil(4096)).min(k / 256).max(1);
+            k.div_ceil(requested_splits).div_ceil(16) * 16
+        };
+        let splits = k.div_ceil(k_chunk).max(1);
+        let mut kc = 16;
+        while kc * kc < k_chunk.min(k) {
+            kc *= 2;
+        }
+        let mut want = Vec::with_capacity(m * n);
+        for r in 0..m {
+            for col in 0..n {
+                let mut sum = rlf_common::CompSum::default();
+                for split in 0..splits {
+                    let begin = split * k_chunk;
+                    let end = (begin + k_chunk).min(k);
+                    let padded_end = begin + (end - begin).div_ceil(16) * 16;
+                    let (mut hi, mut acc) = (0.0f32, 0.0f32);
+                    for p in begin..padded_end {
+                        let (av, bv) = if p < end { (a[p * m + r], b[p * n + col]) } else { (0.0, 0.0) };
+                        acc = av.mul_add(bv, acc);
+                        if (p - begin + 1) % kc == 0 {
+                            hi += acc;
+                            acc = 0.0;
+                        }
+                    }
+                    let partial = hi + acc;
+                    if splits == 1 {
+                        sum = rlf_common::CompSum { sum: partial, comp: 0.0 };
+                    } else {
+                        sum.add(partial);
+                    }
+                }
+                sum.add(bias_host[col]);
+                sum.add(c0[r * n + col]);
+                want.push(sum.value().to_bits());
+            }
+        }
+        let (reference_a, reference_b, reference_c) = (upload(&a, 1), upload(&b, 1), upload(&c0, 1));
+        ops::gemm(&g, &mut scratch, Layout::Tn, m, n, k, reference_a.at(1), reference_b.at(1),
+            reference_c.at(1), Some(bias.ptr()), true, Activation::Identity);
+        let reference = reference_c.to_vec();
+        for (i, (&actual, &expected)) in reference[1..1 + m * n].iter().zip(&want).enumerate() {
+            assert_eq!(actual.to_bits(), expected, "ordered CPU Tn {m}x{n}x{k}, split count {splits}, output {i}");
+        }
+        for (a_offset, b_offset) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let (da, db, dc) = (upload(&a, a_offset), upload(&b, b_offset), upload(&c0, 1));
+            ops::gemm(&g, &mut scratch, Layout::Tn, m, n, k, da.at(a_offset), db.at(b_offset),
+                dc.at(1), Some(bias.ptr()), true, Activation::Identity);
+            let got = dc.to_vec();
+            for (i, (actual, expected)) in got.iter().zip(&reference).enumerate() {
+                assert_eq!(actual.to_bits(), expected.to_bits(),
+                    "Tn {m}x{n}x{k}, operand offsets ({a_offset},{b_offset}), element {i}");
+            }
+            assert!(got[..1].iter().chain(&got[1 + m * n..]).all(|v| v.to_bits() == guard.to_bits()),
+                "Tn output guard overwritten");
         }
     }
 }

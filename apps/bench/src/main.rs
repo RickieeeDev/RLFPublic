@@ -5,9 +5,17 @@
 //!   bench nn  [--batch N] [--seconds S] [--threads N]
 //!   bench gpu [--batch N] [--seconds S]
 //!   bench ppo [--seeds N] [--iterations N] [--adaptive 0|1] [--kl-minibatch 0|1]
+//!             [--continue-critic 0|1] [--fresh-gae 0|1]
+//!             [--shared 0|1] [--shared-value-coef F]
+//!             [--agents N] [--steps N] [--epochs N] [--minibatch N] [--width N] [--depth N]
 //!   bench env [--mode M] [--team-size N] [--arenas N] [--seconds S] [--threads N] [--meshes DIR]
 //!   bench tensor [--m N] [--n N] [--k N] [--reps N]
 //!   bench cublas [--rows N] [--width N] [--depth N] [--obs N] [--actions N] [--reps N]
+//!   bench shared [--shared 0|1] [--env cartpole|soccar] [--seeds N] [--iterations N]
+//!                [--width N] [--depth N] [--value-coef F] [--measure-only 0|1] [--reps N]
+
+mod shared;
+mod shared_network;
 
 use rayon::prelude::*;
 use rlf_common::Rng;
@@ -826,28 +834,42 @@ fn bench_ppo(args: &Args) {
     let iterations: usize = args.get("iterations", 80);
     let adaptive = args.get("adaptive", 0u32) != 0;
     let kl_minibatch = args.get("kl-minibatch", 1u32) != 0;
+    let continue_critic = args.get("continue-critic", 0u32) != 0;
+    let fresh_gae = args.get("fresh-gae", 0u32) != 0;
+    let shared_network = args.get("shared", 0u32) != 0;
+    let shared_value_coef = args.get("shared-value-coef", 1.0f32);
     let lr: f32 = args.get("policy-lr", 1e-3);
+    let agents: usize = args.get("agents", 64);
+    let steps: usize = args.get("steps", 128);
+    let epochs: usize = args.get("epochs", 8);
+    let minibatch: usize = args.get("minibatch", 2048);
+    let width: usize = args.get("width", 64);
+    let depth: usize = args.get("depth", 2);
     assert!(seeds > 0 && iterations > 0);
     let gpu = Gpu::new(0).expect("CUDA GPU");
     let mut solved_steps = Vec::new();
     let mut total_steps = 0u64;
     let mut total_seconds = 0.0f32;
-    println!("PPO CartPole: {seeds} seeds, max {iterations} iterations, adaptive LR {adaptive}, minibatch KL {kl_minibatch}");
+    println!("PPO CartPole: {seeds} seeds, max {iterations} iterations, adaptive LR {adaptive}, minibatch KL {kl_minibatch}, continue critic {continue_critic}, fresh GAE {fresh_gae}, shared {shared_network}, shared value coefficient {shared_value_coef}");
+    println!("  {agents} agents, horizon {steps}, {epochs} epochs, minibatch {minibatch}, hidden {depth}x{width}");
     for seed in 1..=seeds {
         let cfg = PpoConfig {
-            steps_per_iter: 128, epochs: 8, minibatch_size: 2048, ent_coef: 0.0,
-            policy_lr: lr, value_lr: 1e-3, policy_hidden: vec![64, 64], value_hidden: vec![64, 64],
+            steps_per_iter: steps, epochs, minibatch_size: minibatch, ent_coef: 0.0,
+            policy_lr: lr, value_lr: if shared_network { lr } else { 1e-3 }, policy_hidden: vec![width; depth], value_hidden: vec![width; depth],
             activation: Activation::Tanh, seed: seed as u64, kl_check_minibatch: kl_minibatch,
             adaptive_policy_lr: adaptive.then_some(AdaptiveLr { min: lr * 0.1, max: lr * 3.0 }),
+            continue_critic_after_kl: continue_critic, fresh_gae,
+            shared_network, shared_value_coef,
             ..PpoConfig::default()
         };
-        let mut trainer = Trainer::new(CartPole::new(64, seed as u64), cfg, &gpu);
+        let mut trainer = Trainer::new(CartPole::new(agents, seed as u64), cfg, &gpu);
         let start = Instant::now();
-        let (mut best, mut updates, mut stops) = (0.0f32, 0usize, 0usize);
+        let (mut best, mut policy_updates, mut value_updates, mut stops) = (0.0f32, 0usize, 0usize, 0usize);
         for _ in 0..iterations {
             let stats = trainer.iterate();
             best = best.max(stats.mean_episode_length.unwrap_or(0.0));
-            updates += stats.minibatches_run;
+            policy_updates += stats.policy_minibatches_run;
+            value_updates += stats.value_minibatches_run;
             stops += stats.kl_stopped as usize;
             if best >= 450.0 { break; }
         }
@@ -855,8 +877,8 @@ fn bench_ppo(args: &Args) {
         total_steps += trainer.total_steps;
         total_seconds += elapsed;
         if best >= 450.0 { solved_steps.push(trainer.total_steps); }
-        println!("  seed {seed}: best {best:.1}, {} steps, {elapsed:.2}s, {updates} updates, {stops} KL stops, LR {:.2e}{}",
-            trainer.total_steps, trainer.learner.policy.adam.lr, if best >= 450.0 { " (solved)" } else { " (limit reached)" });
+        println!("  seed {seed}: best {best:.1}, {} steps, {elapsed:.2}s, {policy_updates} actor / {value_updates} critic updates, {stops} KL stops, LR {:.2e}{}",
+            trainer.total_steps, trainer.learner.policy_lr(), if best >= 450.0 { " (solved)" } else { " (limit reached)" });
     }
     solved_steps.sort_unstable();
     println!("  solved {}/{seeds}; {:.0} overall steps/s", solved_steps.len(), total_steps as f32 / total_seconds);
@@ -868,7 +890,7 @@ fn bench_ppo(args: &Args) {
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
-        eprintln!("usage: bench <sim|nn|gpu|env|contention|kernels|learner|ppo> [--option value ...]");
+        eprintln!("usage: bench <sim|nn|gpu|env|contention|kernels|learner|cublas|tensor|ppo|shared> [--option value ...]");
         std::process::exit(2);
     };
     let args = Args::parse(rest);
@@ -886,6 +908,7 @@ fn main() {
         "cublas" => bench_cublas(&args),
         "tensor" => bench_tensor(&args),
         "ppo" => bench_ppo(&args),
+        "shared" => shared::run(&args),
         _ => {
             eprintln!("unknown command {cmd}");
             std::process::exit(2);

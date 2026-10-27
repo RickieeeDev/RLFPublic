@@ -115,14 +115,15 @@ struct Ppo {
     max_grad_norm: f32,
     target_kl: Option<f32>,
     kl_check_minibatch: bool,
+    continue_critic_after_kl: bool,
+    fresh_gae: bool,
+    shared_network: bool,
+    shared_value_coef: f32,
     adaptive_policy_lr: bool,
     policy_lr_min: Option<f32>,
     policy_lr_max: Option<f32>,
-    shared_hidden: Vec<usize>,
     policy_hidden: Vec<usize>,
     value_hidden: Vec<usize>,
-    shared_lr: Option<f32>,
-    value_coef: f32,
     activation: String,
     normalize_obs: bool,
     scale_rewards: bool,
@@ -147,14 +148,15 @@ impl Default for Ppo {
             max_grad_norm: d.max_grad_norm,
             target_kl: d.target_kl,
             kl_check_minibatch: d.kl_check_minibatch,
+            continue_critic_after_kl: d.continue_critic_after_kl,
+            fresh_gae: d.fresh_gae,
+            shared_network: d.shared_network,
+            shared_value_coef: d.shared_value_coef,
             adaptive_policy_lr: false,
             policy_lr_min: None,
             policy_lr_max: None,
-            shared_hidden: d.shared_hidden,
             policy_hidden: d.policy_hidden,
             value_hidden: d.value_hidden,
-            shared_lr: d.shared_lr,
-            value_coef: d.value_coef,
             activation: "relu".into(),
             normalize_obs: d.normalize_obs,
             scale_rewards: d.scale_rewards,
@@ -262,6 +264,10 @@ fn summary(window: &[IterStats], elapsed: f32, total_steps: u64) -> String {
         hms(elapsed),
         hms(to_next_b)
     );
+    let policy_updates: usize = window.iter().map(|s| s.policy_minibatches_run).sum();
+    let value_updates: usize = window.iter().map(|s| s.value_minibatches_run).sum();
+    let kl_stops = window.iter().filter(|s| s.kl_stopped).count();
+    out += &format!("\n  >> optimizer updates: actor {policy_updates}, critic {value_updates}; KL stops {kl_stops}/{}", window.len());
     if let Some(last) = window.last().filter(|s| !s.reward_components.is_empty()) {
         let parts: Vec<String> = last.reward_components.iter().map(|(n, v)| format!("{n} {v:+.4}")).collect();
         out += &format!("\n  >> rewards per step: {}", parts.join("  "));
@@ -342,15 +348,16 @@ fn main() {
         max_grad_norm: p.max_grad_norm,
         target_kl: p.target_kl,
         kl_check_minibatch: p.kl_check_minibatch,
+        continue_critic_after_kl: p.continue_critic_after_kl,
+        fresh_gae: p.fresh_gae,
+        shared_network: p.shared_network,
+        shared_value_coef: p.shared_value_coef,
         adaptive_policy_lr: p.adaptive_policy_lr.then_some(AdaptiveLr {
             min: p.policy_lr_min.unwrap_or(p.policy_lr * 0.1),
             max: p.policy_lr_max.unwrap_or(p.policy_lr * 3.0),
         }),
-        shared_hidden: p.shared_hidden.clone(),
         policy_hidden: p.policy_hidden.clone(),
         value_hidden: p.value_hidden.clone(),
-        shared_lr: p.shared_lr,
-        value_coef: p.value_coef,
         activation: parse_activation(&p.activation),
         normalize_obs: p.normalize_obs,
         scale_rewards: p.scale_rewards,
@@ -386,6 +393,9 @@ fn main() {
     let stop = ckpt.join("STOP");
     let steps_per_iter = trainer.cfg.steps_per_iter * n_agents;
     startup.push(format!("seed {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)"));
+    if trainer.learner.is_shared() {
+        startup.push(format!("shared actor/critic trunk: one Adam, joint gradient clipping, value coefficient {}", p.shared_value_coef));
+    }
 
     let mut wb = None;
     if cfg.wandb.enabled {
@@ -398,7 +408,7 @@ fn main() {
                     "seed": seed, "agents": n_agents, "arenas": n_envs, "obs_dim": obs_dim, "actions": n_actions,
                     "steps_per_iter": steps_per_iter, "gpu": gpu.name,
                     "policy_dims": trainer.learner.policy_dims(), "value_dims": trainer.learner.value_dims(),
-                    "shared_layers": trainer.cfg.shared_hidden.len(),
+                    "shared_network": trainer.learner.is_shared(), "shared_value_coef": p.shared_value_coef,
                 }),
             );
         }
@@ -412,12 +422,6 @@ fn main() {
     }
 
     let use_tui = cfg.tui && std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let l = &trainer.learner;
-    let (policy_net, value_net) = (format!("{:?} {} params", l.policy_dims(), si(l.policy_params() as f32)), format!("{:?} {} params", l.value_dims(), si(l.value_params() as f32)));
-    let total_note = match trainer.cfg.shared_hidden.len() {
-        0 => format!("{} trainable", si(l.trainable_params() as f32)),
-        n => format!("first {n} hidden layers shared ({}), {} trainable", si(l.shared_params() as f32), si(l.trainable_params() as f32)),
-    };
     let controls = Arc::new(tui::Controls::default());
     let ui = if use_tui {
         let mut groups: Vec<String> = Vec::new();
@@ -429,8 +433,8 @@ fn main() {
             gpu: gpu.name.clone(),
             arenas: groups.join(" + "),
             agents: n_agents,
-            policy: policy_net.clone(),
-            value: format!("{value_net} ({total_note})"),
+            policy: format!("{:?}", trainer.learner.policy_dims()),
+            value: format!("{:?}", trainer.learner.value_dims()),
             steps_per_iter,
             epochs: trainer.cfg.epochs,
             overlap: trainer.cfg.overlap,
@@ -460,7 +464,7 @@ fn main() {
         println!("rlf training ({path})");
         println!("  gpu       {}", gpu.name);
         println!("  arenas    {n_envs} ({n_agents} agents), obs {obs_dim}, {n_actions} actions, tick skip {}", cfg.tick_skip);
-        println!("  networks  policy {policy_net}, value {value_net} ({total_note})");
+        println!("  networks  {}: policy {:?}, value {:?}", if trainer.learner.is_shared() { "shared" } else { "separate" }, trainer.learner.policy_dims(), trainer.learner.value_dims());
         println!("  rollout   {} steps per iteration, {} epochs, overlap {}", si(steps_per_iter as f32), trainer.cfg.epochs, if trainer.cfg.overlap { "on" } else { "off" });
         for l in &startup {
             println!("  {l}");

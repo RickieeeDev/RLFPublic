@@ -2,12 +2,12 @@
 //! and random-stream states.
 //!
 //! Layout: `<dir>/latest` names the current snapshot folder `<dir>/snapshots/<name>/`, which holds
-//! policy.mlp / value.mlp (rlf_nn::io format), policy.adam / value.adam, state.bin and rng.bin
-//! (with shared layers also shared.mlp / shared.adam; policy.mlp and value.mlp are then still the
-//! whole networks, shared layers included, so acting needs only policy.mlp). A
-//! save writes a complete new snapshot first and only then switches `latest` (temp file + rename),
-//! so a crash during a save leaves the previous snapshot in use. The newest `SNAPSHOTS_KEPT`
-//! snapshots are kept. Checkpoints from before snapshots (the files directly in `<dir>`) still load.
+//! policy.mlp / value.mlp (rlf_nn::io format), state.bin and rng.bin. Separate networks have
+//! policy.adam / value.adam; shared networks have one shared.adam. These layouts never convert
+//! implicitly. Both export ordinary CPU inference models, with identical hidden trunks in shared
+//! mode. A save writes a complete new snapshot first and only then switches `latest` (temp file +
+//! rename), so a crash during a save leaves the previous snapshot in use. The newest
+//! `SNAPSHOTS_KEPT` snapshots are kept. Older flat, separate-network checkpoints still load.
 //!
 //! Not saved, by design: the arenas' game state (a resumed run starts from fresh episodes) and the
 //! reward scaler's per-agent running returns, which belong to those episodes and so restart at 0.
@@ -82,12 +82,32 @@ fn read_state_file(snap: &Path) -> Result<TrainerState> {
         if flag == 0 {
             return Ok(None);
         }
+        if flag != 1 {
+            return Err(bad("invalid statistics presence flag"));
+        }
         let (st, used) = RunningStats::from_bytes(&s[*pos..]).ok_or_else(|| bad("bad statistics"))?;
+        if st.dim() == 0 {
+            return Err(bad("empty normalization statistics"));
+        }
+        for feature in s[*pos + 12..*pos + used].chunks_exact(16) {
+            let f = |i: usize| f32::from_le_bytes(feature[i * 4..i * 4 + 4].try_into().unwrap());
+            let (mean_hi, mean_lo, m2_hi, m2_lo) = (f(0), f(1), f(2), f(3));
+            if ![mean_hi, mean_lo, m2_hi, m2_lo].iter().all(|v| v.is_finite())
+                || !(mean_hi + mean_lo).is_finite()
+                || !(m2_hi + m2_lo).is_finite()
+                || m2_hi + m2_lo < 0.0
+            {
+                return Err(bad("invalid normalization statistics"));
+            }
+        }
         *pos += used;
         Ok(Some(st))
     };
     let obs_stats = read_stats(&mut pos)?;
     let reward_stats = read_stats(&mut pos)?;
+    if reward_stats.as_ref().is_some_and(|s| s.dim() != 1) {
+        return Err(bad("reward statistics must have one feature"));
+    }
     let policy_lr = if pos == s.len() {
         None
     } else {
@@ -154,17 +174,26 @@ mod trainer_io {
         out
     }
 
-    fn parse_adam(b: &[u8]) -> Result<(Vec<f32>, Vec<f32>, u64)> {
+    fn parse_adam(b: &[u8], expected: usize) -> Result<(Vec<f32>, Vec<f32>, u64)> {
         if b.len() < 24 || &b[..8] != ADAM_MAGIC {
             return Err(bad("not an optimizer state file"));
         }
         let t = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let n = u64::from_le_bytes(b[16..24].try_into().unwrap()) as usize;
-        if b.len() != 24 + n * 8 {
+        let n = usize::try_from(u64::from_le_bytes(b[16..24].try_into().unwrap()))
+            .map_err(|_| bad("optimizer state size overflows"))?;
+        if n != expected {
+            return Err(bad("optimizer state size differs from the physical network"));
+        }
+        if n.checked_mul(8).and_then(|size| size.checked_add(24)) != Some(b.len()) {
             return Err(bad("optimizer state truncated"));
         }
-        let vals: Vec<f32> = b[24..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        Ok((vals[..n].to_vec(), vals[n..].to_vec(), t))
+        let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        let m = floats(&b[24..24 + n * 4]);
+        let v = floats(&b[24 + n * 4..]);
+        if !m.iter().all(|x| x.is_finite()) || !v.iter().all(|x| x.is_finite() && *x >= 0.0) {
+            return Err(bad("invalid optimizer moments"));
+        }
+        Ok((m, v, t))
     }
 
     /// Random-stream states: per-agent sampling RNGs (GPU words), the learner's shuffle RNG and
@@ -192,13 +221,21 @@ mod trainer_io {
         if b.len() < 16 || &b[..8] != RNG_MAGIC {
             return Err(bad("not a random-state file"));
         }
-        let n = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
-        if b.len() != 16 + n * 4 + 64 {
-            return Err(bad("random-state file truncated"));
+        let n = usize::try_from(u64::from_le_bytes(b[8..16].try_into().unwrap()))
+            .map_err(|_| bad("random-state size overflows"))?;
+        if n == 0 || n % 8 != 0 || n.checked_mul(4).and_then(|size| size.checked_add(80)) != Some(b.len()) {
+            return Err(bad("random-state file truncated or invalid agent state size"));
         }
-        let agent_words = b[16..16 + n * 4].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let tail: Vec<u64> = b[16 + n * 4..].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        Ok(RngState { agent_words, learner: tail[..4].try_into().unwrap(), trainer: tail[4..].try_into().unwrap() })
+        let agent_words: Vec<u32> = b[16..16 + n * 4].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let read_stream = |offset: usize| std::array::from_fn(|i| {
+            u64::from_le_bytes(b[offset + i * 8..offset + (i + 1) * 8].try_into().unwrap())
+        });
+        let learner: [u64; 4] = read_stream(16 + n * 4);
+        let trainer: [u64; 4] = read_stream(48 + n * 4);
+        if learner == [0; 4] || trainer == [0; 4] || agent_words.chunks_exact(8).any(|words| words.iter().all(|&w| w == 0)) {
+            return Err(bad("invalid all-zero random-stream state"));
+        }
+        Ok(RngState { agent_words, learner, trainer })
     }
 
     impl<E: VecEnv + Send> Trainer<E> {
@@ -217,16 +254,15 @@ mod trainer_io {
             let snap = snapshots.join(&name);
             std::fs::create_dir_all(&snap)?;
 
-            io::save(&self.learner.policy_cpu(), snap.join("policy.mlp"))?;
-            io::save(&self.learner.value_cpu(), snap.join("value.mlp"))?;
-            let mut nets = vec![("policy.adam", &self.learner.policy), ("value.adam", &self.learner.value)];
-            if let Some(s) = &self.learner.shared {
-                io::save(&s.to_cpu(), snap.join("shared.mlp"))?;
-                nets.push(("shared.adam", s));
-            }
-            for (file, net) in nets {
-                let (m, v, t) = net.adam.state();
-                std::fs::write(snap.join(file), adam_bytes(&m, &v, t))?;
+            let (policy, value) = self.learner.networks_to_cpu();
+            io::save(&policy, snap.join("policy.mlp"))?;
+            io::save(&value, snap.join("value.mlp"))?;
+            let primary_file = if self.learner.is_shared() { "shared.adam" } else { "policy.adam" };
+            let (m, v, t) = self.learner.policy_optimizer().state();
+            std::fs::write(snap.join(primary_file), adam_bytes(&m, &v, t))?;
+            if let Some(adam) = self.learner.value_optimizer() {
+                let (m, v, t) = adam.state();
+                std::fs::write(snap.join("value.adam"), adam_bytes(&m, &v, t))?;
             }
             let mut s = Vec::new();
             s.extend_from_slice(STATE_MAGIC);
@@ -243,7 +279,7 @@ mod trainer_io {
             }
             // Optional extension: the policy LR (for adaptive schedules); old checkpoints have none
             s.extend_from_slice(b"LR01");
-            s.extend_from_slice(&self.learner.policy.adam.lr.to_le_bytes());
+            s.extend_from_slice(&self.learner.policy_lr().to_le_bytes());
             std::fs::write(snap.join("state.bin"), &s)?;
             std::fs::write(snap.join("rng.bin"), rng_bytes(&self.rng_state()))?;
 
@@ -269,38 +305,27 @@ mod trainer_io {
         /// silently change what the networks see are errors.
         pub fn load(&mut self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
             let snap = snapshot_dir(dir)?;
+            let shared = match (
+                snap.join("shared.adam").try_exists()?,
+                snap.join("policy.adam").try_exists()?,
+                snap.join("value.adam").try_exists()?,
+            ) {
+                (true, false, false) => true,
+                (false, true, true) => false,
+                _ => return Err(bad("checkpoint has a mixed or incomplete shared/separate optimizer layout")),
+            };
+            if shared != self.learner.is_shared() {
+                let saved = if shared { "shared" } else { "separate" };
+                let current = if self.learner.is_shared() { "shared" } else { "separate" };
+                return Err(bad(&format!("checkpoint uses {saved} networks but the current config uses {current} networks; use a matching shared_network setting or a new checkpoint_dir")));
+            }
             let mut notes = Vec::new();
             let policy = io::load(snap.join("policy.mlp"))?;
             let value = io::load(snap.join("value.mlp"))?;
-            if policy.dims() != self.learner.policy_dims() || value.dims() != self.learner.value_dims() {
-                return Err(bad("checkpoint network shapes differ from the current config"));
-            }
-            // The parameters only mean something under the activations they were trained with
-            let expected = |net: &crate::net::Net| self.learner.shared.as_ref().map_or(net.mlp.hidden_act, |s| s.mlp.hidden_act);
-            for (file, loaded, net) in [("policy", &policy, &self.learner.policy), ("value", &value, &self.learner.value)] {
-                if (loaded.num_layers() > 1 && loaded.hidden_act != expected(net)) || loaded.output_act != net.mlp.output_act {
-                    return Err(bad(&format!(
-                        "the checkpoint's {file} network uses activation {:?} (output {:?}), the config {:?}: set activation to match, or use a new checkpoint_dir",
-                        loaded.hidden_act, loaded.output_act, expected(net)
-                    )));
-                }
-            }
-            // With shared layers, the trainable parts are the shared layers and what follows them
-            let shared_file = snap.join("shared.mlp");
-            let (shared, policy, value) = match (&self.learner.shared, shared_file.exists()) {
-                (None, false) => (None, policy, value),
-                (Some(s), true) => {
-                    let shared = io::load(shared_file)?;
-                    if shared.dims() != s.mlp.dims() {
-                        return Err(bad("the checkpoint's shared layers differ from shared_hidden in the config"));
-                    }
-                    let layers = shared.num_layers();
-                    (Some(shared), policy.split(layers).1, value.split(layers).1)
-                }
-                (Some(_), false) => return Err(bad("the checkpoint has separate policy and value networks: set shared_hidden = [] in the config, or use a new checkpoint_dir")),
-                (None, true) => return Err(bad("the checkpoint has shared layers: set shared_hidden to them in the config, or use a new checkpoint_dir")),
-            };
             let st = read_state_file(&snap)?;
+            if shared && st.policy_lr.is_none() {
+                return Err(bad("shared checkpoint is missing its saved learning rate"));
+            }
             // Observation normalization must match: the networks were trained on its outputs
             match (&st.obs_stats, self.collector.obs_norm.is_some()) {
                 (Some(o), true) if o.dim() != self.collector.env.obs_dim() => return Err(bad("observation size differs from the checkpoint")),
@@ -313,24 +338,33 @@ mod trainer_io {
                 _ => {}
             }
 
-            self.learner.policy.load_params(&policy);
-            self.learner.value.load_params(&value);
-            let mut nets = vec![("policy.adam", &mut self.learner.policy), ("value.adam", &mut self.learner.value)];
-            if let (Some(net), Some(s)) = (&mut self.learner.shared, &shared) {
-                net.load_params(s);
-                nets.push(("shared.adam", net));
-            }
-            for (file, net) in nets {
-                let (m, v, t) = parse_adam(&std::fs::read(snap.join(file))?)?;
-                if m.len() != net.mlp.num_params() {
-                    return Err(bad("optimizer state size differs"));
-                }
-                net.adam.set_state(&m, &v, t);
+            let (primary_size, value_size) = self.learner.optimizer_layout();
+            let primary_file = if shared { "shared.adam" } else { "policy.adam" };
+            let (m, v, t) = parse_adam(&std::fs::read(snap.join(primary_file))?, primary_size)?;
+            let value_adam = value_size.map(|size| {
+                parse_adam(&std::fs::read(snap.join("value.adam"))?, size)
+            }).transpose()?;
+            let rng_file = snap.join("rng.bin");
+            let rng = if rng_file.try_exists()? {
+                Some(parse_rng(&std::fs::read(rng_file)?)?)
+            } else if shared {
+                return Err(bad("shared checkpoint is missing its random-stream state"));
+            } else {
+                None
+            };
+
+            // Every fallible read and state check precedes mutation. This facade also validates
+            // both full network shapes, activations and (when shared) bit-identical trunks before
+            // uploading either network. From here on the restore has no fallible parsing.
+            self.learner.load_network_params(&policy, &value).map_err(|e| bad(&e))?;
+            self.learner.policy_optimizer_mut().set_state(&m, &v, t);
+            if let Some((m, v, t)) = value_adam {
+                self.learner.value_optimizer_mut().unwrap().set_state(&m, &v, t);
             }
             self.iteration = st.iteration;
             self.total_steps = st.total_steps;
             if let (Some(lr), Some(bounds)) = (st.policy_lr, self.cfg.adaptive_policy_lr) {
-                self.learner.policy.adam.lr = lr.clamp(bounds.min, bounds.max);
+                self.learner.set_policy_lr(lr.clamp(bounds.min, bounds.max));
             }
             if let Some(o) = st.obs_stats {
                 self.collector.obs_norm = Some(ObsNormalizer::from_stats(o));
@@ -341,9 +375,7 @@ mod trainer_io {
                 (None, Some(_)) => notes.push("the checkpoint has no reward-scaling statistics: they start fresh".into()),
                 (None, None) => {}
             }
-            let rng_file = snap.join("rng.bin");
-            if rng_file.exists() {
-                let r = parse_rng(&std::fs::read(rng_file)?)?;
+            if let Some(r) = rng {
                 self.learner.rng = Rng::from_state(r.learner);
                 self.rng = Rng::from_state(r.trainer);
                 if r.agent_words.len() == self.collector.rng_dev.len() {

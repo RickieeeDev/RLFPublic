@@ -2,13 +2,12 @@
 //! used by the rollout collector while the trainable one is being updated).
 
 use rlf_cuda::ops::{self, GpuAdam, Scratch};
-use rlf_cuda::{DeviceBuffer, Gpu, GpuMlp, HostBuffer, InputGrad};
+use rlf_cuda::{DeviceBuffer, Gpu, GpuMlp, HostBuffer};
 use rlf_nn::Mlp;
 use std::sync::Arc;
 
 pub struct Net {
     pub mlp: GpuMlp,
-    shape: Mlp,
     grads: DeviceBuffer<f32>,
     pub adam: GpuAdam,
     scratch: Scratch,
@@ -30,7 +29,6 @@ impl Net {
             d_out: DeviceBuffer::zeros(gpu, 0),
             out: Vec::new(),
             batch: 0,
-            shape: mlp,
         }
     }
 
@@ -54,12 +52,6 @@ impl Net {
     pub fn forward_dev(&mut self, input: &DeviceBuffer<f32>, batch: usize) -> &DeviceBuffer<f32> {
         self.batch = batch;
         self.mlp.forward(input, batch)
-    }
-
-    /// `forward_dev` with the input at a device address (batch × in_dim values there)
-    pub fn forward_ptr(&mut self, input: rlf_cuda::DevPtr, batch: usize) -> &DeviceBuffer<f32> {
-        self.batch = batch;
-        self.mlp.forward_from(input, batch)
     }
 
     /// Backpropagates `d_out` (dLoss/dOutput of the last `forward`), clips the gradient norm to
@@ -88,23 +80,15 @@ impl Net {
     /// Backward, clip and Adam step without waiting for the GPU: the gradient norm, clip factor
     /// and finite gate are written to `ctl` (ops::NORM_CTL floats) and used there by the update
     pub fn train_step_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr) {
-        self.train_step_input_to(d_out, max_grad_norm, ctl, None);
-    }
-
-    /// `train_step_to` that also produces dLoss/dInput (batch × in_dim, before this step changes the
-    /// parameters) into `d_input` if given: the gradient for a network feeding this one
-    pub fn train_step_input_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr, d_input: Option<InputGrad>) {
         assert!(d_out.len() >= self.batch * self.out_dim());
         let gpu = self.mlp.gpu().clone();
-        self.mlp.backward_ex(d_out, &mut self.grads, false, d_input);
-        let n = self.grads.len();
-        ops::norm_ctl(&gpu, &mut self.scratch, n, self.grads.ptr(), max_grad_norm, ctl);
-        self.adam.step_ctl(&gpu, &mut self.mlp.params, &self.grads, ctl);
+        self.mlp.backward(d_out, &mut self.grads, false);
+        self.adam.step_clipped(&gpu, &mut self.scratch, &mut self.mlp.params, &self.grads, max_grad_norm, ctl);
     }
 
     /// Copy of the current parameters as a CPU network
     pub fn to_cpu(&self) -> Mlp {
-        let mut m = self.shape.clone();
+        let mut m = Mlp::new(self.mlp.dims(), self.mlp.hidden_act, self.mlp.output_act);
         self.mlp.download_into(&mut m);
         m
     }
@@ -165,12 +149,5 @@ impl Infer {
         assert_eq!(self.mlp.dims(), src.dims());
         let n = src.num_params();
         self.mlp.params.copy_from(&src.params, n);
-    }
-
-    /// Takes the parameters of `src` as this network's parameters from `offset` on: the layers of
-    /// one part of a stacked network (see `Mlp::stack`)
-    pub fn copy_params_at(&mut self, src: &GpuMlp, offset: usize) {
-        assert!(offset + src.num_params() <= self.mlp.num_params());
-        src.params.copy_into(&mut self.mlp.params, offset, src.num_params());
     }
 }

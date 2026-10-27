@@ -6,6 +6,7 @@
 // that must not be contracted or reordered use the explicit _rn intrinsics.
 
 #include <stdint.h>
+#include <cuda_pipeline.h>
 
 #define BM 128
 #define BK 16
@@ -155,7 +156,8 @@ __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C,
 
 // EXTRA: compile in the zero skips and the axpy finish (only the _z kernels: the extra branches cost
 // the register-bound main kernels 3-8% even when unused)
-template <bool AT, bool BT, int BNW, int NT, int TNT, bool EXTRA = false>
+// ASYNC_TN: Tn operands copied straight into shared memory
+template <bool AT, bool BT, int BNW, int NT, int TNT, bool EXTRA = false, bool ASYNC_TN = false>
 __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__restrict__ A, const float *__restrict__ B, float *__restrict__ C,
                                           const float *__restrict__ bias, int accumulate, int act, float act_p, int k_chunk,
                                           float *__restrict__ part, int va, int vb, const float *__restrict__ gy, int gact, float gact_p,
@@ -167,6 +169,12 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
     constexpr int A_PER = BM * BK / 4 / NT;   // float4 of the A tile per thread
     constexpr int B_PER = BNW * BK / 4 / NT;  // float4 of the B tile per thread
     static_assert(A_PER >= 1 && B_PER >= 1, "tile too small for the thread count");
+    static_assert(!ASYNC_TN || (AT && BT), "direct shared copies require Tn storage");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool ASYNC = ASYNC_TN;
+#else
+    constexpr bool ASYNC = false;  // retain register staging without hardware cp.async
+#endif
 
     // Two stages: the next tile is stored into one while the current one is read from the other
     __shared__ __align__(16) float As[2][BK][BM + PAD];
@@ -301,6 +309,39 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
         }
     };
 
+    // Aligned Tn operands already have the shared tile's [k][m/n] order. Copy directly,
+    // without pa/pb registers. The separate kernel instantiation removes the unused
+    // register loader/storer entirely. All row strides and vector origins are 16B aligned.
+    auto copy_async = [&](int k0, int s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+        for (int i = 0; i < A_PER; i++) {
+            int idx = tid + i * NT;
+            int p = idx / (BM / 4), r = (idx % (BM / 4)) * 4;
+            int gp = k0 + p, gr = row0 + r;
+            bool valid = gp < k_end && gr < M;
+            // Use a valid aligned base for zero-fill, never an out-of-allocation pointer.
+            const float *src = valid ? A + (size_t)gp * M + gr : A;
+            __pipeline_memcpy_async(&As[s][p][r], src, 16, valid ? 0 : 16);
+        }
+#pragma unroll
+        for (int i = 0; i < B_PER; i++) {
+            int idx = tid + i * NT;
+            int p = idx / (BNW / 4), c = (idx % (BNW / 4)) * 4;
+            int gp = k0 + p, gc = col0 + c;
+            bool valid = gp < k_end && gc < N;
+            const float *src = valid ? B + (size_t)gp * N + gc : B;
+            __pipeline_memcpy_async(&Bs[s][p][c], src, 16, valid ? 0 : 16);
+        }
+        __pipeline_commit();
+#endif
+    };
+    auto wait_async = [&]() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        __pipeline_wait_prior(0);
+#endif
+    };
+
     float acc[TM][TNT], hi[TM][TNT];
 #pragma unroll
     for (int i = 0; i < TM; i++)
@@ -308,16 +349,25 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
         for (int j = 0; j < TNT; j++) acc[i][j] = hi[i][j] = 0.0f;
 
     if (ntiles > 0) {
-        load(k_begin);
-        store(0);
+        if (ASYNC) {
+            copy_async(k_begin, 0);
+            wait_async();
+        } else {
+            load(k_begin);
+            store(0);
+        }
     }
     __syncthreads();
 
     int since_flush = 0;
     for (int t = 0; t < ntiles; t++) {
         const int cur = t & 1;
-        // Issue the next tile's global loads first; they complete while this tile is computed
-        if (t + 1 < ntiles) load(k_begin + (t + 1) * BK);
+        // The other stage's last readers passed the preceding block barrier, so it is
+        // safe to start overwriting it now while this stage's FMAs execute.
+        if (t + 1 < ntiles) {
+            if (ASYNC) copy_async(k_begin + (t + 1) * BK, cur ^ 1);
+            else load(k_begin + (t + 1) * BK);
+        }
 
         // k tiles start at multiples of BK = 16, so tile t is mask group (k_begin / 16 + t)
         const int g = (k_begin >> 4) + t;
@@ -341,8 +391,12 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
                 for (int j = 0; j < TNT; j++) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
         }
 
-        // The other stage was last read in iteration t - 1, which ended with a barrier
-        if (t + 1 < ntiles) store(cur ^ 1);
+        // Each producer must complete its own copies before the cross-thread barrier.
+        // That barrier publishes the next tile and retires all readers of this tile.
+        if (t + 1 < ntiles) {
+            if (ASYNC) wait_async();
+            else store(cur ^ 1);
+        }
         __syncthreads();
 
         since_flush += BK;
@@ -399,6 +453,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_nn_x(GEMM_ARGS) { gemm
 extern "C" __global__ void __launch_bounds__(256, 1) gemm_tn_x(GEMM_ARGS) { gemm_body<true, true, 128, 256, 8>(GEMM_PASS); }
 extern "C" __global__ void __launch_bounds__(256, 1) gemm_tt_x(GEMM_ARGS) { gemm_body<true, false, 128, 256, 8>(GEMM_PASS); }
 
+// Resource-isolated direct-copy variants. Host dispatch requires va && vb; older target
+// architectures instantiate the original register-staged body instead. No arithmetic changes.
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_tn_async(GEMM_ARGS) { gemm_body<true, true, 64, 256, 4, false, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(512, 1) gemm_tn_async_w(GEMM_ARGS) { gemm_body<true, true, 128, 512, 4, false, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 1) gemm_tn_async_x(GEMM_ARGS) { gemm_body<true, true, 128, 256, 8, false, true>(GEMM_PASS); }
+
 // Sums the k-split partials of each element (in split order, deterministic) and finishes like
 // gemm_body (without the fused column sums: the host runs col_sums afterwards in that case)
 extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *part, float *C, const float *bias, int accumulate, int act,
@@ -431,19 +491,6 @@ extern "C" __global__ void act_backward(int n, int code, float p, const float *y
     }
 }
 
-// Adam, written to match rlf_nn::Adam::step bit for bit (same operations, same rounding order)
-extern "C" __global__ void adam_step(int n, float *p, const float *g, float *m, float *v, float b1, float b2, float eps, float step_size, float bc2_sqrt) {
-    const float one_m_b1 = __fsub_rn(1.0f, b1), one_m_b2 = __fsub_rn(1.0f, b2);
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-        float gi = g[i];
-        float mi = fmaf(one_m_b1, __fsub_rn(gi, m[i]), m[i]);
-        float vi = fmaf(one_m_b2, __fsub_rn(__fmul_rn(gi, gi), v[i]), v[i]);
-        m[i] = mi;
-        v[i] = vi;
-        float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(vi), bc2_sqrt), eps);
-        p[i] = __fsub_rn(p[i], __fdiv_rn(__fmul_rn(step_size, mi), denom));
-    }
-}
 
 extern "C" __global__ void scale(int n, float s, float *x) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __fmul_rn(x[i], s);
@@ -733,6 +780,49 @@ extern "C" __global__ void sample_actions(int rows, int n, const float *logits, 
     logp[i] = __fsub_rn(__fsub_rn(z[pick], m), log_sum);
 }
 
+// Integer loads/stores preserve NaN payloads and signed zeros in the inference outputs.
+extern "C" __global__ void split_actor_value(int rows, int actions, const uint32_t *joint, uint32_t *logits, uint32_t *values) {
+    if (!logits) {
+        if (values) {
+            for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x)
+                values[r] = joint[(size_t)r * (actions + 1) + actions];
+        }
+        return;
+    }
+    const int stride = actions + 1;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * stride; i += gridDim.x * blockDim.x) {
+        int r = i / stride, c = i % stride;
+        if (c < actions) logits[(size_t)r * actions + c] = joint[i];
+        else if (values) values[r] = joint[i];
+    }
+}
+
+extern "C" __global__ void pack_actor_value_grads(int rows, int actions, const uint32_t *d_logits, const float *d_values, float coef,
+                                                  const float *policy_stats, const float *value_stats, uint32_t *out) {
+    __shared__ int invalid_stats;
+    if (policy_stats || value_stats) {
+        if (threadIdx.x == 0) {
+            int invalid = 0;
+            // POLICY_STATS / VALUE_STATS double-word loss summaries.
+            if (policy_stats) for (int i = 0; i < 8; ++i) invalid |= !isfinite(policy_stats[i]);
+            if (value_stats) for (int i = 0; i < 2; ++i) invalid |= !isfinite(value_stats[i]);
+            invalid_stats = invalid;
+        }
+        __syncthreads();
+        if (invalid_stats) {
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * (actions + 1); i += gridDim.x * blockDim.x)
+                out[i] = 0x7fc00000u;
+            return;
+        }
+    }
+    const int stride = actions + 1;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * stride; i += gridDim.x * blockDim.x) {
+        int r = i / stride, c = i % stride;
+        if (c < actions) out[i] = d_logits ? d_logits[(size_t)r * actions + c] : 0;
+        else out[i] = d_values ? __float_as_uint(__fmul_rn(coef, d_values[r])) : 0;
+    }
+}
+
 // ---- device-side training control (no host round trips per minibatch) ----
 
 // Sums NS double-word block partials (layout [blocks][NS][2], as written by block_stats) in block
@@ -748,8 +838,7 @@ extern "C" __global__ void reduce_block_stats(int blocks, int ns, const float *p
 
 // From the sumsq_partial double-words: ctl = [norm, clip factor, 1 if finite else 0]. Same order and
 // operations as the host path (CompSum over blocks, sqrt, max / norm), so identical results.
-extern "C" __global__ void norm_clip_ctl(int blocks, const float *hi, const float *lo, float max_norm, float *ctl) {
-    if (threadIdx.x != 0) return;
+__device__ __forceinline__ void make_norm_ctl(int blocks, const float *hi, const float *lo, float max_norm, float *ctl) {
     float h = 0.0f, l = 0.0f;
     for (int b = 0; b < blocks; b++) dw_add_dw(h, l, hi[b], lo[b]);
     float norm = __fsqrt_rn(__fadd_rn(h, l));
@@ -759,12 +848,76 @@ extern "C" __global__ void norm_clip_ctl(int blocks, const float *hi, const floa
     ctl[2] = finite ? 1.0f : 0.0f;
 }
 
+extern "C" __global__ void norm_clip_ctl(int blocks, const float *hi, const float *lo, float max_norm, float *ctl) {
+    if (threadIdx.x == 0) make_norm_ctl(blocks, hi, lo, max_norm, ctl);
+}
+
+// Native CPU bias coefficients preserve the host platform's powi rounding exactly. The device
+// accepted-step count selects the entry, so rejected gradients never consume a bias correction.
+__device__ __forceinline__ void prepare_adam(bool accept, uint64_t *count, float *scalars, float lr,
+                                            const float *bias, uint64_t base, int entries, uint64_t expected_generation) {
+    scalars[2] = accept ? 1.0f : 0.0f;
+    if (!accept) return;
+    uint64_t t = *count;
+    if (t != UINT64_MAX) ++t;
+    uint64_t offset = t > base ? t - base - 1 : 0;
+    uint64_t generation = (uint64_t)__float_as_uint(bias[0]) | ((uint64_t)__float_as_uint(bias[1]) << 32);
+    // Host submissions conservatively refill before reaching this limit. Graph replays cannot
+    // silently run beyond their captured window or use a window replaced by a later refill.
+    if (generation != expected_generation || t < base || (t == base && t != UINT64_MAX) || offset >= (uint64_t)entries) {
+        scalars[2] = 0.0f;
+        asm volatile("trap;");
+        return;
+    }
+    *count = t;
+    scalars[0] = __fdiv_rn(lr, bias[2 + offset * 2]);
+    scalars[1] = bias[2 + offset * 2 + 1];
+}
+
+// Raw APIs share the exact same device clock as the fused norm-control path.
+extern "C" __global__ void adam_prepare(int n, const float *g, const float *ctl, uint64_t *count, float *scalars, float lr,
+                                       const float *bias, uint64_t base, int entries, uint64_t expected_generation) {
+    if (ctl) {
+        if (threadIdx.x == 0) prepare_adam(ctl[2] != 0.0f, count, scalars, lr, bias, base, entries, expected_generation);
+        return;
+    }
+    int invalid = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) invalid |= !isfinite(g[i]);
+    int any_invalid = __syncthreads_or(invalid);
+    if (threadIdx.x == 0) prepare_adam(!any_invalid, count, scalars, lr, bias, base, entries, expected_generation);
+}
+
+// Large raw updates check finite gradients in parallel, without serializing all reads onto one SM.
+extern "C" __global__ void adam_finite_partial(int n, const float *g, uint32_t *invalid_flags) {
+    int invalid = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        invalid |= !isfinite(g[i]);
+    int any_invalid = __syncthreads_or(invalid);
+    if (threadIdx.x == 0) invalid_flags[blockIdx.x] = (uint32_t)any_invalid;
+}
+
+extern "C" __global__ void adam_prepare_flags(int blocks, const uint32_t *invalid_flags,
+                                              uint64_t *count, float *scalars, float lr, const float *bias, uint64_t base, int entries, uint64_t expected_generation) {
+    int invalid = 0;
+    for (int i = threadIdx.x; i < blocks; i += blockDim.x) invalid |= invalid_flags[i] != 0;
+    int any_invalid = __syncthreads_or(invalid);
+    if (threadIdx.x == 0) prepare_adam(!any_invalid, count, scalars, lr, bias, base, entries, expected_generation);
+}
+
+extern "C" __global__ void norm_clip_adam_ctl(int blocks, const float *hi, const float *lo, float max_norm, float *ctl,
+                                             uint64_t *count, float *scalars, float lr, const float *bias, uint64_t base, int entries, uint64_t expected_generation) {
+    if (threadIdx.x != 0) return;
+    make_norm_ctl(blocks, hi, lo, max_norm, ctl);
+    prepare_adam(ctl[2] != 0.0f, count, scalars, lr, bias, base, entries, expected_generation);
+}
+
 // adam_step with the gradient clip factor and the non-finite gate read from ctl (see norm_clip_ctl).
 // g * factor is the same rounding as the separate scale pass did, so identical results.
-extern "C" __global__ void adam_step_ctl(int n, float *p, const float *g, float *m, float *v, float b1, float b2, float eps, float step_size, float bc2_sqrt,
-                                         const float *ctl) {
-    if (ctl[2] == 0.0f) return;
-    const float f = ctl[1];
+extern "C" __global__ void adam_step_ctl(int n, float *p, const float *g, float *m, float *v, float b1, float b2, float eps,
+                                         const float *scalars, const float *ctl) {
+    if (scalars[2] == 0.0f) return;
+    const float step_size = scalars[0], bc2_sqrt = scalars[1];
+    const float f = ctl ? ctl[1] : 1.0f;
     const float one_m_b1 = __fsub_rn(1.0f, b1), one_m_b2 = __fsub_rn(1.0f, b2);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         float gi = f == 1.0f ? g[i] : __fmul_rn(g[i], f);

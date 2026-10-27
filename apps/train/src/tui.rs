@@ -428,7 +428,7 @@ impl App {
         let l = len.last().copied().unwrap_or(f32::NAN);
         lines.push(row("ep length", (l, spark(len.iter())), format!("{l:.1}s")));
         if let Some(s) = &self.last {
-            lines.push(Line::styled(format!("{:<10}{}/{} epochs, {} steps/iter", "", s.epochs_run, self.info.epochs, si(self.info.steps_per_iter as f32)), Style::new().fg(Color::DarkGray)));
+            lines.push(Line::styled(format!("ep {}/{} of {} | mb {}/{} | {} steps", s.policy_epochs_run, s.value_epochs_run, self.info.epochs, s.policy_minibatches_run, s.value_minibatches_run, si(self.info.steps_per_iter as f32)), Style::new().fg(Color::DarkGray)));
         }
         f.render_widget(Paragraph::new(lines).block(panel("learning (last 40 iterations)")), area);
     }
