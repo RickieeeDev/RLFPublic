@@ -7,5 +7,5 @@ pub mod mlp;
 pub mod ops;
 
 pub use driver::{CudaError, DevPtr, DeviceBuffer, Gpu, GraphExec, HostBuffer, set_fine_grained_submission, set_latency_work_active, use_high_priority_streams};
-pub use mlp::GpuMlp;
+pub use mlp::{GpuMlp, InputGrad};
 pub use ops::{GpuAdam, Layout, Scratch};

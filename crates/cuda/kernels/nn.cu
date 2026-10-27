@@ -70,6 +70,11 @@ __device__ __forceinline__ float act_fwd(int code, float p, float x) {
 //              same operations as the act_backward kernel, so bit-identical to running it after)
 //   if cs_hi:  per block, the column sums of v over the block's rows go to cs_hi/cs_lo[blockIdx.y][col]
 //              (double-word; col_sums_final adds the row blocks up: the bias gradient, fused)
+//   if axpy:   C = fma(alpha, v, old C), the same single rounding as the axpy kernel after it
+// Zero skips (exact: a product with an exact zero factor leaves every running sum unchanged, since
+// none of them is ever -0): with nz_k, the k tiles whose 16 positions hold only zeros in A are not
+// multiplied; with nz_n, blocks whose columns of B hold only zeros skip the whole k loop. Bit g of
+// these masks (u32 words) is set when positions [16g, 16g + 16) hold any nonzero value.
 
 // g *= f'(z), from the activation output y (identical to the act_backward kernel)
 __device__ __forceinline__ float act_grad(int code, float p, float y, float g) {
@@ -87,7 +92,7 @@ __device__ __forceinline__ float act_grad(int code, float p, float y, float g) {
 template <int BNW, int TNT, typename ColOf>
 __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C, const float *__restrict__ bias, int accumulate, int act, float act_p,
                                             float *__restrict__ part, const float *__restrict__ gy, int gact, float gact_p,
-                                            float *__restrict__ cs_hi, float *__restrict__ cs_lo, float (&hi)[TM][TNT], float (&lo)[TM][TNT],
+                                            float *__restrict__ cs_hi, float *__restrict__ cs_lo, int axpy, float alpha, float (&hi)[TM][TNT], float (&lo)[TM][TNT],
                                             float *scratch, int tid, int tx, int ty, int row0, int col0, ColOf col_of) {
     if (part) {
         // The slice's sum is exactly hi (its low word is zero)
@@ -123,6 +128,7 @@ __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C,
             if (accumulate) dw_add(h, l, C[o]);
             float v = act_fwd(act, act_p, __fadd_rn(h, l));
             if (gy) v = act_grad(gact, gact_p, gy[o], v);
+            if (axpy) v = fmaf(alpha, v, C[o]);
             C[o] = v;
             dw_add(csh[j], csl[j], v);
         }
@@ -147,11 +153,14 @@ __device__ __forceinline__ void gemm_finish(int M, int N, float *__restrict__ C,
     }
 }
 
-template <bool AT, bool BT, int BNW, int NT, int TNT>
+// EXTRA: compile in the zero skips and the axpy finish (only the _z kernels: the extra branches cost
+// the register-bound main kernels 3-8% even when unused)
+template <bool AT, bool BT, int BNW, int NT, int TNT, bool EXTRA = false>
 __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__restrict__ A, const float *__restrict__ B, float *__restrict__ C,
                                           const float *__restrict__ bias, int accumulate, int act, float act_p, int k_chunk,
                                           float *__restrict__ part, int va, int vb, const float *__restrict__ gy, int gact, float gact_p,
-                                          float *__restrict__ cs_hi, float *__restrict__ cs_lo, int kc) {
+                                          float *__restrict__ cs_hi, float *__restrict__ cs_lo, int kc,
+                                          const unsigned int *__restrict__ nz_k, const unsigned int *__restrict__ nz_n, int axpy, float alpha) {
     static_assert(BM / TM * (BNW / TNT) == NT, "thread layout must cover the tile");
     static_assert(TNT % 4 == 0, "columns per thread come in groups of 4");
     constexpr int CG = BNW * 4 / TNT;  // spacing of a thread's column groups
@@ -170,7 +179,13 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
     const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BNW;
     const int k_begin = blockIdx.z * k_chunk;
     const int k_end = min(K, k_begin + k_chunk);
-    const int ntiles = k_end > k_begin ? (k_end - k_begin + BK - 1) / BK : 0;
+    int ntiles = k_end > k_begin ? (k_end - k_begin + BK - 1) / BK : 0;
+    // A block whose B columns are all zero has an all-zero sum: skip its k loop (block-uniform)
+    if (EXTRA && nz_n) {
+        bool any = false;
+        for (int g = col0 >> 4; g < (min(N, col0 + BNW) + 15) >> 4; g++) any |= (nz_n[g >> 5] >> (g & 31)) & 1u;
+        if (!any) ntiles = 0;
+    }
 
     // Global -> register staging for one tile. Each float4 runs along the operand's contiguous
     // dimension: k for normal operands, m / n for transposed ones (va / vb: 16-byte aligned and
@@ -304,6 +319,10 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
         // Issue the next tile's global loads first; they complete while this tile is computed
         if (t + 1 < ntiles) load(k_begin + (t + 1) * BK);
 
+        // k tiles start at multiples of BK = 16, so tile t is mask group (k_begin / 16 + t)
+        const int g = (k_begin >> 4) + t;
+        const bool skip = EXTRA && nz_k && !((__ldg(nz_k + (g >> 5)) >> (g & 31)) & 1u);
+        if (!skip)
 #pragma unroll
         for (int kk = 0; kk < BK; kk++) {
             float a[TM], b[TNT];
@@ -350,18 +369,23 @@ __device__ __forceinline__ void gemm_body(int M, int N, int K, const float *__re
 
     // The A tile memory is free after the last barrier of the main loop
     static_assert(2 * (BM / TM) * BNW <= 2 * BK * (BM + PAD), "column-sum scratch does not fit");
-    gemm_finish<BNW, TNT>(M, N, C, bias, accumulate, act, act_p, part, gy, gact, gact_p, cs_hi, cs_lo, hi, lo, &As[0][0][0], tid, tx, ty, row0, col0,
-                          col_of);
+    gemm_finish<BNW, TNT>(M, N, C, bias, accumulate, act, act_p, part, gy, gact, gact_p, cs_hi, cs_lo, EXTRA && axpy, alpha, hi, lo, &As[0][0][0], tid, tx, ty, row0,
+                          col0, col_of);
 }
 
-#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part, int va, int vb, const float *gy, int gact, float gact_p, float *cs_hi, float *cs_lo, int kc
-#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part, va, vb, gy, gact, gact_p, cs_hi, cs_lo, kc
+#define GEMM_ARGS int M, int N, int K, const float *A, const float *B, float *C, const float *bias, int accumulate, int act, float act_p, int k_chunk, float *part, int va, int vb, const float *gy, int gact, float gact_p, float *cs_hi, float *cs_lo, int kc, const unsigned int *nz_k, const unsigned int *nz_n, int axpy, float alpha
+#define GEMM_PASS M, N, K, A, B, C, bias, accumulate, act, act_p, k_chunk, part, va, vb, gy, gact, gact_p, cs_hi, cs_lo, kc, nz_k, nz_n, axpy, alpha
 
 // 128 x 64 tiles, 256 threads, two blocks per SM (at most 128 registers per thread)
 extern "C" __global__ void __launch_bounds__(256, 2) gemm_nt(GEMM_ARGS) { gemm_body<false, false, 64, 256, 4>(GEMM_PASS); }
 extern "C" __global__ void __launch_bounds__(256, 2) gemm_nn(GEMM_ARGS) { gemm_body<false, true, 64, 256, 4>(GEMM_PASS); }
 extern "C" __global__ void __launch_bounds__(256, 2) gemm_tn(GEMM_ARGS) { gemm_body<true, true, 64, 256, 4>(GEMM_PASS); }
 extern "C" __global__ void __launch_bounds__(256, 2) gemm_tt(GEMM_ARGS) { gemm_body<true, false, 64, 256, 4>(GEMM_PASS); }
+// The same with the zero skips and the axpy finish compiled in
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_nt_z(GEMM_ARGS) { gemm_body<false, false, 64, 256, 4, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_nn_z(GEMM_ARGS) { gemm_body<false, true, 64, 256, 4, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_tn_z(GEMM_ARGS) { gemm_body<true, true, 64, 256, 4, true>(GEMM_PASS); }
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_tt_z(GEMM_ARGS) { gemm_body<true, false, 64, 256, 4, true>(GEMM_PASS); }
 // 128 x 128 tiles, 512 threads, one block per SM: each loaded tile value is reused by twice as
 // many outputs (for wide layers)
 extern "C" __global__ void __launch_bounds__(512, 1) gemm_nt_w(GEMM_ARGS) { gemm_body<false, false, 128, 512, 4>(GEMM_PASS); }
@@ -378,7 +402,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_tt_x(GEMM_ARGS) { gemm
 // Sums the k-split partials of each element (in split order, deterministic) and finishes like
 // gemm_body (without the fused column sums: the host runs col_sums afterwards in that case)
 extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *part, float *C, const float *bias, int accumulate, int act,
-                                       float act_p, const float *gy, int gact, float gact_p) {
+                                       float act_p, const float *gy, int gact, float gact_p, int axpy, float alpha) {
     size_t n = (size_t)M * N;
     for (size_t o = (size_t)blockIdx.x * blockDim.x + threadIdx.x; o < n; o += (size_t)gridDim.x * blockDim.x) {
         float h = 0.0f, l = 0.0f;
@@ -387,6 +411,7 @@ extern "C" __global__ void gemm_reduce(int M, int N, int splits, const float *pa
         if (accumulate) dw_add(h, l, C[o]);
         float v = act_fwd(act, act_p, __fadd_rn(h, l));
         if (gy) v = act_grad(gact, gact_p, gy[o], v);
+        if (axpy) v = fmaf(alpha, v, C[o]);
         C[o] = v;
     }
 }
@@ -603,6 +628,27 @@ __device__ __forceinline__ float action_log_prob(const float *z, int n, int a) {
 extern "C" __global__ void action_logp(int rows, int n, const float *logits, const uint32_t *actions, float *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows) out[i] = action_log_prob(logits + (size_t)i * n, n, (int)actions[i]);
+}
+
+// action_logp for the rows whose rollout index idx[i] is a multiple of stride, written to
+// out[idx[i] / stride] (the KL guard's reference layout)
+extern "C" __global__ void action_logp_scatter(int rows, int n, const float *logits, const uint32_t *actions, const uint32_t *idx, int stride, float *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows && idx[i] % (uint32_t)stride == 0) out[idx[i] / (uint32_t)stride] = action_log_prob(logits + (size_t)i * n, n, (int)actions[i]);
+}
+
+// Bit g of nz is set when any of columns [16g, 16g + 16) of X (rows x cols, cols <= 1024) holds a
+// value other than +-0 (NaN counts). nz (2 words) must start zeroed. Atomic ORs: order-independent.
+extern "C" __global__ void nonzero_col_groups(int rows, int cols, const float *x, unsigned int *nz) {
+    unsigned long long mask = 0;
+    int n = rows * cols;
+    for (int o = blockIdx.x * blockDim.x + threadIdx.x; o < n; o += gridDim.x * blockDim.x)
+        if (x[o] != 0.0f) mask |= 1ull << ((o % cols) >> 4);
+    unsigned int lo = __reduce_or_sync(0xffffffffu, (unsigned int)mask), hi = __reduce_or_sync(0xffffffffu, (unsigned int)(mask >> 32));
+    if ((threadIdx.x & 31) == 0) {
+        if (lo) atomicOr(nz, lo);
+        if (hi) atomicOr(nz + 1, hi);
+    }
 }
 
 // Approximate KL(reference || these logits) over the rows' actions: per-block sums of

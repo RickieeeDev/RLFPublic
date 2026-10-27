@@ -777,7 +777,7 @@ fn bench_learner(args: &Args) {
                 }
                 db_done = false;
                 if l > 0 {
-                    let ep = ops::Epilogue { grad_of: Some((net.acts[l].ptr(), act)), col_sums: Some((net.grads.at(net.ranges[l - 1].1), false)) };
+                    let ep = ops::Epilogue { grad_of: Some((net.acts[l].ptr(), act)), col_sums: Some((net.grads.at(net.ranges[l - 1].1), false)), ..Default::default() };
                     ops::gemm_ex(&g, &mut s, Layout::Nn, rows, i, o, delta.ptr(), net.params.at(w), delta_prev.ptr(), None, false, Activation::Identity, ep);
                     std::mem::swap(&mut delta, &mut delta_prev);
                     mark("dX gemm + fused act/db", times);

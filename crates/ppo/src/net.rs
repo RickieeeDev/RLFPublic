@@ -2,7 +2,7 @@
 //! used by the rollout collector while the trainable one is being updated).
 
 use rlf_cuda::ops::{self, GpuAdam, Scratch};
-use rlf_cuda::{DeviceBuffer, Gpu, GpuMlp, HostBuffer};
+use rlf_cuda::{DeviceBuffer, Gpu, GpuMlp, HostBuffer, InputGrad};
 use rlf_nn::Mlp;
 use std::sync::Arc;
 
@@ -91,9 +91,9 @@ impl Net {
         self.train_step_input_to(d_out, max_grad_norm, ctl, None);
     }
 
-    /// `train_step_to` that also writes dLoss/dInput (batch × in_dim, before this step changes the
-    /// parameters) to `d_input` if given: the gradient for a network feeding this one
-    pub fn train_step_input_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr, d_input: Option<rlf_cuda::DevPtr>) {
+    /// `train_step_to` that also produces dLoss/dInput (batch × in_dim, before this step changes the
+    /// parameters) into `d_input` if given: the gradient for a network feeding this one
+    pub fn train_step_input_to(&mut self, d_out: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: rlf_cuda::DevPtr, d_input: Option<InputGrad>) {
         assert!(d_out.len() >= self.batch * self.out_dim());
         let gpu = self.mlp.gpu().clone();
         self.mlp.backward_ex(d_out, &mut self.grads, false, d_input);

@@ -105,6 +105,14 @@ pub struct Epilogue {
     /// Write the column sums of the finished output to this address (length n), adding to it if
     /// the flag is set (backward pass: the bias gradient)
     pub col_sums: Option<(DevPtr, bool)>,
+    /// C = alpha · result + old C, one fused multiply-add per value: bit-identical to writing the
+    /// result elsewhere and running `axpy` (not with `accumulate`)
+    pub axpy: Option<f32>,
+    /// Bitmask (2 u32 words, from `nonzero_col_groups`) of the 16-wide k groups where A holds any
+    /// nonzero value; the other groups are not multiplied (exact: their products are all zero)
+    pub nonzero_k: Option<DevPtr>,
+    /// The same for the columns of B: blocks whose columns are all zero skip their k loop
+    pub nonzero_n: Option<DevPtr>,
 }
 
 /// Which tile to use, measured on an RTX 5070 Ti over full 25.6k-row PPO minibatch updates (4 x
@@ -155,6 +163,11 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         gpu.sync();
     }
     assert!(m * n < i32::MAX as usize && m * k < i32::MAX as usize && n * k < i32::MAX as usize, "gemm too large for 32-bit indexing");
+    assert!(!(accumulate && ep.axpy.is_some()), "axpy and accumulate both update the old C");
+    assert!(ep.nonzero_k.is_none() || k <= 1024, "zero-skip masks cover k <= 1024");
+    assert!(ep.nonzero_n.is_none() || n <= 1024, "zero-skip masks cover n <= 1024");
+    let (nz_k, nz_n) = (Arg::P(ep.nonzero_k.unwrap_or(0)), Arg::P(ep.nonzero_n.unwrap_or(0)));
+    let (axpy, alpha) = (Arg::I(ep.axpy.is_some() as i32), Arg::F(ep.axpy.unwrap_or(0.0)));
     let (code, p) = act_code(act);
     let (gy, gcode, gp) = match ep.grad_of {
         Some((y, a)) => {
@@ -163,7 +176,10 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         }
         None => (0, 0, 0.0),
     };
-    let tile = tile_for(layout, n, k);
+    // Zero skips and the axpy finish are compiled into narrow-tile kernels only (the _z variants),
+    // so the main kernels pay nothing for them. The calls that use them pick narrow tiles anyway.
+    let extra = ep.axpy.is_some() || ep.nonzero_k.is_some() || ep.nonzero_n.is_some();
+    let tile = if extra { Tile::Narrow } else { tile_for(layout, n, k) };
     let (bn, threads) = match tile {
         Tile::Narrow => (BN_NARROW, THREADS),
         Tile::Wide => (BN_WIDE, 512),
@@ -176,6 +192,10 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
     let splits = k.div_ceil(k_chunk).max(1);
     let kc = fold_len(k_chunk.min(k));
     let f = match (layout, tile) {
+        (Layout::Nt, _) if extra => gpu.k.gemm_nt_z,
+        (Layout::Nn, _) if extra => gpu.k.gemm_nn_z,
+        (Layout::Tn, _) if extra => gpu.k.gemm_tn_z,
+        (Layout::Tt, _) if extra => gpu.k.gemm_tt_z,
         (Layout::Nt, Tile::Narrow) => gpu.k.gemm_nt,
         (Layout::Nn, Tile::Narrow) => gpu.k.gemm_nn,
         (Layout::Tn, Tile::Narrow) => gpu.k.gemm_tn,
@@ -214,7 +234,7 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         gpu.launch(f, grid, threads, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(bias),
             Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::I(k_chunk as i32), Arg::P(0), Arg::I(va), Arg::I(vb),
-            Arg::P(gy), Arg::I(gcode), Arg::F(gp), Arg::P(ch), Arg::P(cl), Arg::I(kc as i32),
+            Arg::P(gy), Arg::I(gcode), Arg::F(gp), Arg::P(ch), Arg::P(cl), Arg::I(kc as i32), nz_k, nz_n, axpy, alpha,
         ]);
         if let Some((out, acc)) = ep.col_sums {
             gpu.launch(gpu.k.col_sums_final, (n.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[
@@ -228,11 +248,11 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
         gpu.launch(f, grid, threads, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::P(a), Arg::P(b), Arg::P(c), Arg::P(0),
             Arg::I(0), Arg::I(0), Arg::F(0.0), Arg::I(k_chunk as i32), Arg::P(part), Arg::I(va), Arg::I(vb),
-            Arg::P(0), Arg::I(0), Arg::F(0.0), Arg::P(0), Arg::P(0), Arg::I(kc as i32),
+            Arg::P(0), Arg::I(0), Arg::F(0.0), Arg::P(0), Arg::P(0), Arg::I(kc as i32), nz_k, nz_n, Arg::I(0), Arg::F(0.0),
         ]);
         gpu.launch(gpu.k.gemm_reduce, grid_1d(gpu, m * n), THREADS, &[
             Arg::I(m as i32), Arg::I(n as i32), Arg::I(splits as i32), Arg::P(part), Arg::P(c), Arg::P(bias),
-            Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::P(gy), Arg::I(gcode), Arg::F(gp),
+            Arg::I(accumulate as i32), Arg::I(code), Arg::F(p), Arg::P(gy), Arg::I(gcode), Arg::F(gp), axpy, alpha,
         ]);
         // The split path has no fused column sums: a separate pass over the finished output
         if let Some((out, acc)) = ep.col_sums {
@@ -472,6 +492,29 @@ pub fn ppo_value_loss_to(gpu: &Gpu, s: &mut Scratch, rows: usize, v: DevPtr, tar
 /// Log-probability of each row's action under `logits` (rows × n), written to `out` (rows)
 pub fn action_logp(gpu: &Gpu, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, out: DevPtr) {
     gpu.launch(gpu.k.action_logp, (rows.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(out)]);
+}
+
+/// `action_logp` for the rows whose rollout index (`idx`, u32 per row) is a multiple of `stride`,
+/// written to out[index / stride]
+#[allow(clippy::too_many_arguments)]
+pub fn action_logp_scatter(gpu: &Gpu, rows: usize, n: usize, logits: DevPtr, actions: DevPtr, idx: DevPtr, stride: usize, out: DevPtr) {
+    if rows == 0 {
+        return;
+    }
+    gpu.launch(gpu.k.action_logp_scatter, (rows.div_ceil(THREADS as usize) as u32, 1, 1), THREADS, &[
+        Arg::I(rows as i32), Arg::I(n as i32), Arg::P(logits), Arg::P(actions), Arg::P(idx), Arg::I(stride as i32), Arg::P(out),
+    ]);
+}
+
+/// Into `mask` (2 words): bit g set when any of columns [16g, 16g + 16) of x (rows x cols, cols <=
+/// 1024) is nonzero, for `Epilogue::nonzero_k` / `nonzero_n`. Never waits (graph-capturable).
+pub fn nonzero_col_groups(gpu: &Gpu, rows: usize, cols: usize, x: DevPtr, mask: &mut DeviceBuffer<u32>) {
+    assert!(cols <= 1024 && mask.len() >= 2 && rows * cols < i32::MAX as usize);
+    mask.fill_zero();
+    if rows * cols == 0 {
+        return;
+    }
+    gpu.launch(gpu.k.nonzero_col_groups, grid_1d(gpu, rows * cols), THREADS, &[Arg::I(rows as i32), Arg::I(cols as i32), Arg::P(x), Arg::P(mask.ptr())]);
 }
 
 /// Floats `ppo_kl_to` writes: (sum, comp) of the KL terms

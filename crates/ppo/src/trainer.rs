@@ -20,7 +20,7 @@ use crate::VecEnv;
 use rayon::prelude::*;
 use rlf_common::{CompSum, Rng};
 use rlf_cuda::ops::{self as gops, Scratch};
-use rlf_cuda::{DeviceBuffer, Gpu, HostBuffer};
+use rlf_cuda::{DeviceBuffer, Gpu, HostBuffer, InputGrad};
 use rlf_env::{EpisodeInfo, StepBuffers, Team};
 use rlf_nn::{Activation, Mlp, init};
 use std::sync::Arc;
@@ -570,9 +570,9 @@ struct LearnerBuffers {
     mb_ret: DeviceBuffer<f32>,
     d_logits: DeviceBuffer<f32>,
     d_v: DeviceBuffer<f32>,
-    /// Gradients at the shared layers' output: from the policy (then the sum), from the value net
+    /// Gradient at the shared layers' output: the policy's, then value_coef times the value net's
+    /// added in by its backward pass
     d_feat: DeviceBuffer<f32>,
-    d_feat_v: DeviceBuffer<f32>,
     /// The KL guard's reference: log-probabilities of the actions of every `guard_stride`-th
     /// rollout row under the policy at the start of the update, and those rows' indices
     start_logp: DeviceBuffer<f32>,
@@ -732,36 +732,20 @@ impl Learner {
         dv.d_logits.ensure(mb * na);
         if let Some(s) = &self.shared {
             dv.d_feat.ensure(mb * s.out_dim());
-            dv.d_feat_v.ensure(mb * s.out_dim());
         }
         if self.order.len() != total {
             self.order = (0..total as u32).collect();
         }
-        // The KL guard's reference: the policy as it is now, before this update. One forward over
-        // the rollout. (The rollout's own log-probabilities are from the collecting policy, which
+        // The KL guard's reference: the policy as it is now, before this update, on every stride-th
+        // rollout row. (The rollout's own log-probabilities are from the collecting policy, which
         // with overlap is an update behind: guarding on them would stop updates for that lag.)
-        // Only every stride-th row is kept, which makes this forward a fraction of the update's cost.
+        // Filled in epoch 0, once the first minibatch is known (see there).
         let guard = self.cfg.target_kl.is_some();
         let stride = guard_stride(total);
         if guard {
             let probes = total.div_ceil(stride);
             dv.start_logp.ensure(probes);
             dv.probe_idx.ensure(probes);
-            dv.probe_idx.upload(&(0..probes).map(|i| (i * stride) as u32).collect::<Vec<_>>());
-            let mut p0 = 0;
-            while p0 < probes {
-                let rows = mb.min(probes - p0);
-                let idx = dv.probe_idx.at(p0);
-                gops::gather_rows(&gpu, rows, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
-                gops::gather_rows(&gpu, rows, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
-                let x = match &mut self.shared {
-                    Some(s) => s.forward_dev(&dv.mb_obs, rows).ptr(),
-                    None => dv.mb_obs.ptr(),
-                };
-                let logits = self.policy.forward_ptr(x, rows).ptr();
-                gops::action_logp(&gpu, rows, na, logits, dv.mb_actions.ptr(), dv.start_logp.at(p0));
-                p0 += rows;
-            }
         }
 
         let batches_per_epoch = total.div_ceil(mb);
@@ -779,6 +763,30 @@ impl Learner {
         for epoch in 0..self.cfg.epochs {
             self.rng.shuffle(&mut self.order);
             dv.order.upload(&self.order);
+            if guard && epoch == 0 {
+                // The first minibatch runs before any update, so its own logits are the reference
+                // for its rows (written there); one forward covers the other reference rows
+                let mut in_first = vec![false; total];
+                for &i in &self.order[..mb] {
+                    in_first[i as usize] = true;
+                }
+                let rest: Vec<u32> = (0..total).step_by(stride).filter(|&i| !in_first[i]).map(|i| i as u32).collect();
+                dv.probe_idx.upload(&rest);
+                let mut p0 = 0;
+                while p0 < rest.len() {
+                    let rows = mb.min(rest.len() - p0);
+                    let idx = dv.probe_idx.at(p0);
+                    gops::gather_rows(&gpu, rows, d, idx, g.obs.ptr(), dv.mb_obs.ptr());
+                    gops::gather_rows(&gpu, rows, 1, idx, g.actions.ptr(), dv.mb_actions.ptr());
+                    let x = match &mut self.shared {
+                        Some(s) => s.forward_dev(&dv.mb_obs, rows).ptr(),
+                        None => dv.mb_obs.ptr(),
+                    };
+                    let logits = self.policy.forward_ptr(x, rows).ptr();
+                    gops::action_logp_scatter(&gpu, rows, na, logits, dv.mb_actions.ptr(), idx, stride, dv.start_logp.ptr());
+                    p0 += rows;
+                }
+            }
             let stopped_before = actor_stopped;
             let mut epoch_kl = CompSum::default();
             let mut epoch_samples = 0usize;
@@ -808,6 +816,10 @@ impl Learner {
                 let mut actor = !actor_stopped;
                 if actor {
                     let logits = self.policy.forward_ptr(x, m).ptr();
+                    if guard && epoch == 0 && start == 0 {
+                        // Still the policy at the start of the update: the reference for these rows
+                        gops::action_logp_scatter(&gpu, m, na, logits, dv.mb_actions.ptr(), idx, stride, dv.start_logp.ptr());
+                    }
                     gops::ppo_policy_loss_to(
                         &gpu, &mut dv.scratch, m, na, logits, dv.mb_actions.ptr(), dv.mb_logp.ptr(), dv.mb_adv.ptr(), self.cfg.clip, self.cfg.ent_coef, dv.d_logits.ptr(), p_stats,
                     );
@@ -841,15 +853,15 @@ impl Learner {
                 }
                 let shared = self.shared.is_some() && actor;
                 if actor {
-                    self.policy.train_step_input_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl, shared.then(|| dv.d_feat.ptr()));
+                    self.policy.train_step_input_to(&dv.d_logits, self.cfg.max_grad_norm, p_ctl, shared.then(|| InputGrad::Write(dv.d_feat.ptr())));
                 }
 
                 let v = self.value.forward_ptr(x, m).ptr();
                 gops::ppo_value_loss_to(&gpu, &mut dv.scratch, m, v, dv.mb_ret.ptr(), dv.d_v.ptr(), v_stats);
-                self.value.train_step_input_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl, shared.then(|| dv.d_feat_v.ptr()));
+                // With shared layers, value_coef times the value gradient is added onto the policy's
+                // at their output (fused into the GEMM that computes it)
+                self.value.train_step_input_to(&dv.d_v, self.cfg.max_grad_norm, v_ctl, shared.then(|| InputGrad::AddScaled(dv.d_feat.ptr(), self.cfg.value_coef)));
                 if let (Some(s), true) = (&mut self.shared, actor) {
-                    // Gradient of policy loss + value_coef * value loss at the shared output
-                    gops::axpy(&gpu, m * s.out_dim(), self.cfg.value_coef, dv.d_feat_v.ptr(), dv.d_feat.ptr());
                     s.train_step_to(&dv.d_feat, self.cfg.max_grad_norm, dv.stats.at(slot + SHARED_CTL));
                 }
                 slots.push((m, actor, guard_rows));
@@ -1018,13 +1030,24 @@ impl<E: VecEnv + Send> Trainer<E> {
                 d_logits: z(),
                 d_v: z(),
                 d_feat: z(),
-                d_feat_v: z(),
                 start_logp: z(),
                 probe_idx: DeviceBuffer::zeros(gpu, 0),
                 stats: z(),
                 scratch: Scratch::new(gpu),
             },
         };
+        // The networks that read raw observations skip always-zero input features (exactly)
+        let mut collector = collector;
+        let mut learner = learner;
+        collector.policy.mlp.skip_zero_inputs();
+        collector.value.mlp.skip_zero_inputs();
+        match &mut learner.shared {
+            Some(s) => s.mlp.skip_zero_inputs(),
+            None => {
+                learner.policy.mlp.skip_zero_inputs();
+                learner.value.mlp.skip_zero_inputs();
+            }
+        }
         let t = cfg.steps_per_iter;
         Self {
             ready: None,
