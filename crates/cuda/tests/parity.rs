@@ -217,7 +217,7 @@ fn large_gemm_graph_capture_and_thread_cleanup() {
     for _ in 0..3 {
         std::thread::scope(|scope| scope.spawn(|| {
             let mut scratch = Scratch::new(&g);
-            let ep = ops::Epilogue { grad_of: None, col_sums: Some((sums.ptr(), false)) };
+            let ep = ops::Epilogue { col_sums: Some((sums.ptr(), false)), ..Default::default() };
             ops::gemm_ex(&g, &mut scratch, Layout::Nn, m, n, k, a.ptr(), b.ptr(), c.ptr(), None, false, Activation::Identity, ep);
             g.sync();
             let graph = g.capture(|| ops::gemm_ex(&g, &mut scratch, Layout::Nn, m, n, k, a.ptr(), b.ptr(), c.ptr(), None, false, Activation::Identity, ep)).unwrap();
@@ -286,7 +286,7 @@ fn mlp_matches_cpu_backend() {
         let mut grads = DeviceBuffer::zeros(&g, gm.num_params());
         // The input gradient (for a network feeding this one) comes with the parameter gradients
         let d_in = DeviceBuffer::<f32>::zeros(&g, batch * 29);
-        gm.backward_ex(&dd, &mut grads, false, Some(d_in.ptr()));
+        gm.backward_ex(&dd, &mut grads, false, Some(rlf_cuda::InputGrad::Write(d_in.ptr())));
         let gpu_grads = grads.to_vec();
 
         let (eo, eg, ei) = (max_rel(&gpu_out, &cpu_out), max_rel(&gpu_grads, &cpu_grads), max_rel(&d_in.to_vec(), &cpu_dx));
@@ -419,7 +419,7 @@ fn gemm_fused_epilogue_matches_separate_passes() {
 
             let fused = DeviceBuffer::<f32>::zeros(&g, m * n);
             let sums = DeviceBuffer::<f32>::zeros(&g, n);
-            let ep = ops::Epilogue { grad_of: Some((dy.ptr(), act)), col_sums: Some((sums.ptr(), false)) };
+            let ep = ops::Epilogue { grad_of: Some((dy.ptr(), act)), col_sums: Some((sums.ptr(), false)), ..Default::default() };
             ops::gemm_ex(&g, &mut s, Layout::Nn, m, n, k, da.ptr(), db.ptr(), fused.ptr(), None, false, Activation::Identity, ep);
             let got = fused.to_vec();
             let diff = got.iter().zip(&want).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
