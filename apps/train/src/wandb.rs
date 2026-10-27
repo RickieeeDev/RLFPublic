@@ -259,8 +259,10 @@ fn metrics(s: &IterStats, tick_skip: u32) -> Map<String, Value> {
     put("learn/explained_variance", s.explained_variance);
     put("learn/policy_grad_norm", s.policy_grad_norm);
     put("learn/value_grad_norm", s.value_grad_norm);
-    put("learn/epochs", s.epochs_run as f32);
-    put("learn/minibatches", s.minibatches_run as f32);
+    put("learn/policy_epochs", s.policy_epochs_run as f32);
+    put("learn/value_epochs", s.value_epochs_run as f32);
+    put("learn/policy_minibatches", s.policy_minibatches_run as f32);
+    put("learn/value_minibatches", s.value_minibatches_run as f32);
     put("learn/policy_lr", s.policy_lr);
     // Averaged over combined iterations: the fraction of them stopped early by the KL limit
     put("learn/kl_stopped", s.kl_stopped as u8 as f32);

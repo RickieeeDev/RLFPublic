@@ -202,6 +202,17 @@ pub fn gemm_ex(gpu: &Gpu, s: &mut Scratch, layout: Layout, m: usize, n: usize, k
     };
     let va = (a % 16 == 0 && a_contig % 4 == 0) as i32;
     let vb = (b % 16 == 0 && b_contig % 4 == 0) as i32;
+    // Tn vectors map directly to shared rows. Keep the register-staged kernels for any
+    // unaligned pointer/stride, and isolate their register demand from the async variants.
+    let f = if layout == Layout::Tn && va != 0 && vb != 0 {
+        match tile {
+            Tile::Narrow => gpu.k.gemm_tn_async,
+            Tile::Wide => gpu.k.gemm_tn_async_w,
+            Tile::Big => gpu.k.gemm_tn_async_x,
+        }
+    } else {
+        f
+    };
     if splits == 1 {
         // Fused column sums: one double-word partial per row block, added up below
         let (ch, cl) = match ep.col_sums {
@@ -286,7 +297,15 @@ pub fn scale(gpu: &Gpu, n: usize, factor: f32, x: DevPtr) {
     gpu.launch(gpu.k.scale, grid_1d(gpu, n), THREADS, &[Arg::I(n as i32), Arg::F(factor), Arg::P(x)]);
 }
 
+const ADAM_BIAS_WINDOW: usize = 1024;
+
 /// Adam optimizer state on the GPU; same update as `rlf_nn::Adam`, bit for bit
+///
+/// Ordinary updates never read back the clock. Bias coefficients use native CPU `powi` semantics:
+/// a reusable 1024-attempt window is refilled with a synchronization only when exhausted or when
+/// beta changes. Learning-rate changes do not refill it. New/restored clocks are already known.
+/// Optimizer graph replay beyond the prepared window is unsupported and raises a device error;
+/// inference graphs are unaffected.
 pub struct GpuAdam {
     pub lr: f32,
     pub beta1: f32,
@@ -294,61 +313,143 @@ pub struct GpuAdam {
     pub eps: f32,
     m: DeviceBuffer<f32>,
     v: DeviceBuffer<f32>,
-    t: u64,
+    // Little-endian words of the device-owned accepted-step count.
+    t: DeviceBuffer<u32>,
+    // [step size, sqrt(second-moment bias correction), accepted gate].
+    scalars: DeviceBuffer<f32>,
+    // Allocated only by large, unclipped raw steps; production step_clipped never needs it.
+    finite_flags: DeviceBuffer<u32>,
+    bias: DeviceBuffer<f32>,
+    bias_host: Vec<f32>,
+    bias_base: u64,
+    bias_generation: u64,
+    bias_remaining: usize,
+    bias_betas: [u32; 2],
+    known_count: Option<u64>,
 }
 
 impl GpuAdam {
     pub fn new(gpu: &Arc<Gpu>, num_params: usize, lr: f32) -> Self {
-        Self { lr, beta1: 0.9, beta2: 0.999, eps: 1e-8, m: DeviceBuffer::zeros(gpu, num_params), v: DeviceBuffer::zeros(gpu, num_params), t: 0 }
+        Self {
+            lr, beta1: 0.9, beta2: 0.999, eps: 1e-8,
+            m: DeviceBuffer::zeros(gpu, num_params), v: DeviceBuffer::zeros(gpu, num_params),
+            t: DeviceBuffer::zeros(gpu, 2), scalars: DeviceBuffer::zeros(gpu, 3),
+            finite_flags: DeviceBuffer::zeros(gpu, 0),
+            bias: DeviceBuffer::zeros(gpu, 0), bias_host: Vec::new(), bias_base: 0,
+            bias_remaining: 0, bias_betas: [0; 2], bias_generation: 0, known_count: Some(0),
+        }
     }
 
+    /// Download the accepted-step count, synchronizing this thread's queued GPU work.
     pub fn steps(&self) -> u64 {
-        self.t
+        let mut words = [0u32; 2];
+        self.t.download(&mut words);
+        u64::from(words[0]) | (u64::from(words[1]) << 32)
     }
 
-    /// (first moments, second moments, step count), for checkpoints
+    /// (First moments, second moments, step count), for checkpoints. Downloads synchronize this
+    /// thread's queued GPU work; use outside the per-update hot path.
     pub fn state(&self) -> (Vec<f32>, Vec<f32>, u64) {
-        (self.m.to_vec(), self.v.to_vec(), self.t)
+        (self.m.to_vec(), self.v.to_vec(), self.steps())
     }
 
     pub fn set_state(&mut self, m: &[f32], v: &[f32], t: u64) {
         assert!(m.len() == self.m.len() && v.len() == self.v.len(), "optimizer state size mismatch");
         self.m.upload(m);
         self.v.upload(v);
-        self.t = t;
+        self.t.upload(&[t as u32, (t >> 32) as u32]);
+        self.known_count = Some(t);
+        self.bias_remaining = 0;
     }
 
-    /// `step` with gradient clipping folded in: the clip factor and the non-finite gate come from
-    /// `ctl` on the GPU (see `norm_ctl`). On a non-finite gradient the parameters and moments stay
-    /// unchanged, as with the host path; only the step counter still advances.
-    pub fn step_ctl(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>, ctl: DevPtr) {
+    /// Clip and prepare Adam in the norm reduction itself, without an extra kernel or ordinary
+    /// per-update host readback (see the infrequent bias-window refill on `GpuAdam`).
+    /// Non-finite norms reject the entire update, including the accepted-step count.
+    pub fn step_clipped(&mut self, gpu: &Gpu, scratch: &mut Scratch, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>, max_grad_norm: f32, ctl: DevPtr) {
         let n = self.m.len();
         assert_eq!(params.len(), n);
         assert_eq!(grads.len(), n);
-        self.t += 1;
-        let t = self.t.min(i32::MAX as u64) as i32;
-        let bc1 = 1.0 - self.beta1.powi(t);
-        let bc2_sqrt = (1.0 - self.beta2.powi(t)).sqrt();
-        let step_size = self.lr / bc1;
-        gpu.launch(gpu.k.adam_step_ctl, grid_1d(gpu, n), THREADS, &[
-            Arg::I(n as i32), Arg::P(params.ptr()), Arg::P(grads.ptr()), Arg::P(self.m.ptr()), Arg::P(self.v.ptr()),
-            Arg::F(self.beta1), Arg::F(self.beta2), Arg::F(self.eps), Arg::F(step_size), Arg::F(bc2_sqrt), Arg::P(ctl),
+        self.prepare_bias();
+        let blocks = grid_1d(gpu, n).0.min(1024) as usize;
+        scratch.ensure(blocks);
+        gpu.launch(gpu.k.sumsq_partial, (blocks as u32, 1, 1), THREADS, &[
+            Arg::I(n as i32), Arg::P(grads.ptr()), Arg::P(scratch.hi.ptr()), Arg::P(scratch.lo.ptr()),
+        ]);
+        gpu.launch(gpu.k.norm_clip_adam_ctl, (1, 1, 1), 32, &[
+            Arg::I(blocks as i32), Arg::P(scratch.hi.ptr()), Arg::P(scratch.lo.ptr()), Arg::F(max_grad_norm), Arg::P(ctl),
+            Arg::P(self.t.ptr()), Arg::P(self.scalars.ptr()), Arg::F(self.lr),
+            Arg::P(self.bias.ptr()), Arg::U(self.bias_base), Arg::I(ADAM_BIAS_WINDOW as i32), Arg::U(self.bias_generation),
+        ]);
+        self.apply(gpu, params, grads, ctl);
+    }
+
+    /// Apply the clip factor and finite gate from `norm_ctl`. Rejected updates leave parameters,
+    /// moments and the device-owned accepted-step count unchanged.
+    pub fn step_ctl(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>, ctl: DevPtr) {
+        self.prepare(gpu, params, grads, ctl);
+        self.apply(gpu, params, grads, ctl);
+    }
+
+    /// Unclipped Adam; non-finite gradients reject the entire update.
+    pub fn step(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>) {
+        self.prepare(gpu, params, grads, 0);
+        self.apply(gpu, params, grads, 0);
+    }
+
+    fn prepare_bias(&mut self) {
+        let betas = [self.beta1.to_bits(), self.beta2.to_bits()];
+        if self.bias_remaining == 0 || self.bias_betas != betas {
+            let base = self.known_count.take().unwrap_or_else(|| self.steps());
+            self.bias_generation = self.bias_generation.checked_add(1).expect("Adam bias generation overflow");
+            self.bias_host.resize(2 + ADAM_BIAS_WINDOW * 2, 0.0);
+            // Raw generation words detect stale optimizer graphs after a table refill.
+            self.bias_host[0] = f32::from_bits(self.bias_generation as u32);
+            self.bias_host[1] = f32::from_bits((self.bias_generation >> 32) as u32);
+            for (offset, pair) in self.bias_host[2..].chunks_exact_mut(2).enumerate() {
+                let exponent = base.saturating_add(offset as u64 + 1).min(i32::MAX as u64) as i32;
+                pair[0] = 1.0 - self.beta1.powi(exponent);
+                pair[1] = (1.0 - self.beta2.powi(exponent)).sqrt();
+            }
+            self.bias.ensure(self.bias_host.len());
+            self.bias.upload(&self.bias_host);
+            self.bias_base = base;
+            self.bias_betas = betas;
+            self.bias_remaining = ADAM_BIAS_WINDOW;
+        }
+        // At most one accepted step per submission; rejections only leave extra covered entries.
+        self.bias_remaining -= 1;
+    }
+
+    fn prepare(&mut self, gpu: &Gpu, params: &DeviceBuffer<f32>, grads: &DeviceBuffer<f32>, ctl: DevPtr) {
+        let n = self.m.len();
+        assert_eq!(params.len(), n);
+        assert_eq!(grads.len(), n);
+        self.prepare_bias();
+        // A single CTA is sufficient for tiny inputs; distribute large scans across SMs.
+        // The flag storage is reused and only exists when a caller uses the raw API.
+        if ctl == 0 && n > 4096 {
+            let blocks = grid_1d(gpu, n).0.min(1024);
+            self.finite_flags.ensure(blocks as usize);
+            gpu.launch(gpu.k.adam_finite_partial, (blocks, 1, 1), THREADS, &[
+                Arg::I(n as i32), Arg::P(grads.ptr()), Arg::P(self.finite_flags.ptr()),
+            ]);
+            gpu.launch(gpu.k.adam_prepare_flags, (1, 1, 1), THREADS, &[
+                Arg::I(blocks as i32), Arg::P(self.finite_flags.ptr()), Arg::P(self.t.ptr()), Arg::P(self.scalars.ptr()),
+                Arg::F(self.lr), Arg::P(self.bias.ptr()), Arg::U(self.bias_base), Arg::I(ADAM_BIAS_WINDOW as i32), Arg::U(self.bias_generation),
+            ]);
+            return;
+        }
+        gpu.launch(gpu.k.adam_prepare, (1, 1, 1), THREADS, &[
+            Arg::I(n as i32), Arg::P(grads.ptr()), Arg::P(ctl), Arg::P(self.t.ptr()), Arg::P(self.scalars.ptr()),
+            Arg::F(self.lr), Arg::P(self.bias.ptr()), Arg::U(self.bias_base), Arg::I(ADAM_BIAS_WINDOW as i32), Arg::U(self.bias_generation),
         ]);
     }
 
-    pub fn step(&mut self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>) {
+    fn apply(&self, gpu: &Gpu, params: &mut DeviceBuffer<f32>, grads: &DeviceBuffer<f32>, ctl: DevPtr) {
         let n = self.m.len();
-        assert_eq!(params.len(), n);
-        assert_eq!(grads.len(), n);
-        self.t += 1;
-        // Scalars computed exactly like rlf_nn::Adam::step, on the host
-        let t = self.t.min(i32::MAX as u64) as i32;
-        let bc1 = 1.0 - self.beta1.powi(t);
-        let bc2_sqrt = (1.0 - self.beta2.powi(t)).sqrt();
-        let step_size = self.lr / bc1;
-        gpu.launch(gpu.k.adam_step, grid_1d(gpu, n), THREADS, &[
+        gpu.launch(gpu.k.adam_step_ctl, grid_1d(gpu, n), THREADS, &[
             Arg::I(n as i32), Arg::P(params.ptr()), Arg::P(grads.ptr()), Arg::P(self.m.ptr()), Arg::P(self.v.ptr()),
-            Arg::F(self.beta1), Arg::F(self.beta2), Arg::F(self.eps), Arg::F(step_size), Arg::F(bc2_sqrt),
+            Arg::F(self.beta1), Arg::F(self.beta2), Arg::F(self.eps), Arg::P(self.scalars.ptr()), Arg::P(ctl),
         ]);
     }
 }
@@ -360,6 +461,39 @@ pub fn gather_rows(gpu: &Gpu, rows: usize, dim: usize, idx: DevPtr, src: DevPtr,
     }
     assert!(rows * dim < i32::MAX as usize);
     gpu.launch(gpu.k.gather_rows, grid_1d(gpu, rows * dim), THREADS, &[Arg::I(rows as i32), Arg::I(dim as i32), Arg::P(idx), Arg::P(src), Arg::P(dst)]);
+}
+
+/// Split row-major [actor logits..., value] without changing any bits. Either output may be null.
+pub fn split_actor_value(gpu: &Gpu, rows: usize, actions: usize, joint: DevPtr, logits: DevPtr, values: DevPtr) {
+    if rows == 0 || (logits == 0 && values == 0) || (actions == 0 && values == 0) {
+        return;
+    }
+    assert!(actions < i32::MAX as usize && rows <= (i32::MAX as usize - 1) / (actions + 1));
+    let count = if logits == 0 { rows } else { rows * (actions + 1) };
+    gpu.launch(gpu.k.split_actor_value, grid_1d(gpu, count), THREADS, &[
+        Arg::I(rows as i32), Arg::I(actions as i32), Arg::P(joint), Arg::P(logits), Arg::P(values),
+    ]);
+}
+
+/// Interleave actor and coefficient-weighted value gradients; omitted (null) heads become zero.
+/// Actor lanes are bit-exact copies, and the value coefficient is applied exactly once.
+pub fn pack_actor_value_grads(gpu: &Gpu, rows: usize, actions: usize, d_logits: DevPtr, d_values: DevPtr, value_coef: f32, out: DevPtr) {
+    pack_actor_value_grads_checked(gpu, rows, actions, d_logits, d_values, value_coef, 0, 0, out);
+}
+
+/// As `pack_actor_value_grads`, but a non-finite loss statistic poisons the joint gradient so
+/// Adam rejects the whole shared update even when a loss's own gradient happens to be finite.
+/// Stats point to POLICY_STATS / VALUE_STATS floats respectively; either may be null.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_actor_value_grads_checked(gpu: &Gpu, rows: usize, actions: usize, d_logits: DevPtr, d_values: DevPtr, value_coef: f32, policy_stats: DevPtr, value_stats: DevPtr, out: DevPtr) {
+    if rows == 0 {
+        return;
+    }
+    assert!(actions < i32::MAX as usize && rows <= (i32::MAX as usize - 1) / (actions + 1));
+    gpu.launch(gpu.k.pack_actor_value_grads, grid_1d(gpu, rows * (actions + 1)), THREADS, &[
+        Arg::I(rows as i32), Arg::I(actions as i32), Arg::P(d_logits), Arg::P(d_values), Arg::F(value_coef),
+        Arg::P(policy_stats), Arg::P(value_stats), Arg::P(out),
+    ]);
 }
 
 /// Sums NS double-word stats over the per-block partials written by the loss kernels
@@ -472,4 +606,112 @@ pub fn norm_ctl(gpu: &Gpu, s: &mut Scratch, n: usize, x: DevPtr, max_norm: f32, 
     s.ensure(blocks);
     gpu.launch(gpu.k.sumsq_partial, (blocks as u32, 1, 1), THREADS, &[Arg::I(n as i32), Arg::P(x), Arg::P(s.hi.ptr()), Arg::P(s.lo.ptr())]);
     gpu.launch(gpu.k.norm_clip_ctl, (1, 1, 1), 32, &[Arg::I(blocks as i32), Arg::P(s.hi.ptr()), Arg::P(s.lo.ptr()), Arg::F(max_norm), Arg::P(ctl)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adam_device_scalars_match_cpu_powi() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        let mut params = DeviceBuffer::<f32>::zeros(&gpu, 0);
+        let grads = DeviceBuffer::<f32>::zeros(&gpu, 0);
+        let mut adam = GpuAdam::new(&gpu, 0, 3e-4);
+        for (b1, b2) in [(0.9f32, 0.999f32), (0.8, 0.97), (f32::from_bits(0x3f7fffff), f32::from_bits(0x3f7ffffe))] {
+            adam.beta1 = b1;
+            adam.beta2 = b2;
+            adam.set_state(&[], &[], 0);
+            for count in (1u64..=4097).chain([65535, 65536, 65537, i32::MAX as u64, i32::MAX as u64 + 1, (1u64 << 53) + 7, u64::MAX]) {
+                if count > 4097 {
+                    adam.set_state(&[], &[], count - 1);
+                }
+                adam.step(&gpu, &mut params, &grads);
+                let exponent = count.min(i32::MAX as u64) as i32;
+                let expected = [adam.lr / (1.0 - b1.powi(exponent)), (1.0 - b2.powi(exponent)).sqrt(), 1.0];
+                let scalars = adam.scalars.to_vec();
+                for (i, (&actual, &expected)) in scalars.iter().zip(&expected).enumerate() {
+                    assert_eq!(actual.to_bits(), expected.to_bits(),
+                        "count={count} b1={b1:?}/{:08x} b2={b2:?}/{:08x} scalar={i}: GPU={actual:?} CPU={expected:?}",
+                        b1.to_bits(), b2.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adam_bias_window_handles_rejection_resume_and_hyperparameter_changes() {
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) => return println!("skipping: no CUDA GPU ({e})"),
+        };
+        let mut params = DeviceBuffer::from_slice(&gpu, &[1.0f32]);
+        let mut expected_params = DeviceBuffer::from_slice(&gpu, &[1.0f32]);
+        let good = DeviceBuffer::from_slice(&gpu, &[0.3f32]);
+        let bad = DeviceBuffer::from_slice(&gpu, &[f32::NAN]);
+        let mut adam = GpuAdam::new(&gpu, 1, 3e-4);
+        let mut reference = GpuAdam::new(&gpu, 1, 3e-4);
+        adam.set_state(&[0.01], &[0.003], 131);
+        reference.set_state(&[0.01], &[0.003], 131);
+        let ctl = DeviceBuffer::<f32>::zeros(&gpu, NORM_CTL);
+        let mut scratch = Scratch::new(&gpu);
+        let mut device_storage = 0;
+        let mut host_storage = std::ptr::null();
+        for attempt in 0..ADAM_BIAS_WINDOW + 8 {
+            if attempt == ADAM_BIAS_WINDOW / 2 {
+                adam.lr = 7e-4;
+                reference.lr = adam.lr;
+            }
+            let reject = (ADAM_BIAS_WINDOW - 1..=ADAM_BIAS_WINDOW + 1).contains(&attempt);
+            let grads = if reject { &bad } else { &good };
+            match attempt % 3 {
+                0 => adam.step(&gpu, &mut params, grads),
+                1 => {
+                    norm_ctl(&gpu, &mut scratch, 1, grads.ptr(), f32::INFINITY, ctl.ptr());
+                    adam.step_ctl(&gpu, &mut params, grads, ctl.ptr());
+                }
+                _ => adam.step_clipped(&gpu, &mut scratch, &mut params, grads, f32::INFINITY, ctl.ptr()),
+            }
+            if !reject {
+                reference.step(&gpu, &mut expected_params, &good);
+            }
+            assert_eq!(adam.bias_generation, if attempt < ADAM_BIAS_WINDOW { 1 } else { 2 },
+                "attempt={attempt}: LR changes must not refill the coefficient window");
+            if attempt == 0 {
+                device_storage = adam.bias.ptr();
+                host_storage = adam.bias_host.as_ptr();
+            }
+            assert_eq!(adam.bias.ptr(), device_storage);
+            assert_eq!(adam.bias_host.as_ptr(), host_storage);
+        }
+        let expected_count = 131 + ADAM_BIAS_WINDOW as u64 + 8 - 3;
+        assert_eq!(adam.steps(), expected_count);
+        assert_eq!(params.to_vec()[0].to_bits(), expected_params.to_vec()[0].to_bits());
+        assert_eq!(adam.state(), reference.state());
+
+        adam.beta1 = 0.85;
+        adam.beta2 = 0.95;
+        reference.beta1 = adam.beta1;
+        reference.beta2 = adam.beta2;
+        adam.step(&gpu, &mut params, &good);
+        reference.step(&gpu, &mut expected_params, &good);
+        assert_eq!(adam.bias_generation, 3, "beta changes must replace the table");
+        assert_eq!(adam.bias_base, expected_count);
+        assert_eq!(adam.bias.ptr(), device_storage);
+        assert_eq!(adam.bias_host.as_ptr(), host_storage);
+        assert_eq!(params.to_vec()[0].to_bits(), expected_params.to_vec()[0].to_bits());
+        assert_eq!(adam.state(), reference.state());
+
+        // Saturation must select a valid entry even when restoring the maximum count directly.
+        adam.set_state(&[0.01], &[0.003], u64::MAX);
+        adam.step(&gpu, &mut params, &good);
+        assert_eq!(adam.steps(), u64::MAX);
+        assert_eq!(adam.bias_base, u64::MAX);
+        let scalars = adam.scalars.to_vec();
+        assert_eq!(scalars[0].to_bits(), (adam.lr / (1.0 - adam.beta1.powi(i32::MAX))).to_bits());
+        assert_eq!(scalars[1].to_bits(), (1.0 - adam.beta2.powi(i32::MAX)).sqrt().to_bits());
+    }
 }

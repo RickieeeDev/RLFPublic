@@ -36,8 +36,9 @@ The startup log reports the extra simulated decisions.
 Normal episode auto-resets are never re-staggered.
 
 Compare aggregate elapsed time and full-update SPS, not the mean of displayed SPS.
-KL-stopped iterations may perform fewer updates; track `minibatches_run` and
-`kl_stopped`. Measure total time including startup when comparing short experiments.
+KL-stopped iterations may perform fewer updates; track `policy_minibatches_run`,
+`value_minibatches_run` and `kl_stopped`. Measure total time including startup when
+comparing short experiments.
 For total environment interactions, include the reported warm-up decisions and,
 with overlap enabled, the one prefetched rollout beyond the training-step counter.
 
@@ -45,6 +46,15 @@ For learning comparisons, use the same frozen opponent snapshots, evaluation see
 side swaps and scenario mix. Start with several training seeds and expand promising
 variants. A smaller actor can improve SPS while reducing final skill. Changing its
 shape requires a new run or deliberate distillation, not resuming the old checkpoint.
+
+For independent ablations, set `[ppo] continue_critic_after_kl = true` to retain the
+normal critic budget after a finite actor KL stop, or `fresh_gae = true` to prepare
+targets with the learner's current critic. Both default to false. Compare each alone
+before combining them, with identical seeds, network shapes and interaction budgets.
+`fresh_gae` also works with the production `shared_network = true` mode. Shared mode
+requires matching hidden shapes/common initial LR and rejects critic-only continuation:
+changing the shared trunk through critic gradients also changes the actor. Start in a new
+checkpoint directory, never overwrite or implicitly convert a separate-model run.
 
 Research basis: [staggered resets](https://arxiv.org/html/2511.21011),
 [parallel data collection](https://arxiv.org/html/2506.03404v1), and

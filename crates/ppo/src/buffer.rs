@@ -28,7 +28,7 @@ pub struct Rollout {
     pub steps: usize,
     pub agents: usize,
     pub values: Vec<f32>,
-    /// Scaled rewards, with γ·V(final obs) already added on truncated steps
+    /// Scaled rewards; target preparation adds γ·V(final obs) once on truncated steps.
     pub rewards: Vec<f32>,
     /// 1 where the episode ended after this step (terminated or truncated)
     pub dones: Vec<u8>,
@@ -38,6 +38,15 @@ pub struct Rollout {
     pub episodes: Vec<EpisodeInfo>,
     /// Mean raw value of each reward component over this rollout's steps
     pub reward_components: Vec<(String, f32)>,
+    /// Historical normalized truncation observations, followed by the final next observations.
+    #[cfg(feature = "gpu")]
+    pub(crate) bootstrap_obs: Vec<f32>,
+    /// Rollout indices of the truncation observations (true terminations are excluded).
+    #[cfg(feature = "gpu")]
+    pub(crate) bootstrap_rows: Vec<usize>,
+    /// Collection has finished, but values, bootstraps and GAE have not been prepared yet.
+    #[cfg(feature = "gpu")]
+    pub(crate) gae_pending: bool,
 }
 
 impl Rollout {
@@ -53,6 +62,12 @@ impl Rollout {
             returns: vec![0.0; n],
             episodes: Vec::new(),
             reward_components: Vec::new(),
+            #[cfg(feature = "gpu")]
+            bootstrap_obs: Vec::new(),
+            #[cfg(feature = "gpu")]
+            bootstrap_rows: Vec::new(),
+            #[cfg(feature = "gpu")]
+            gae_pending: false,
         }
     }
 

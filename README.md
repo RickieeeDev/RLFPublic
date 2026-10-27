@@ -3,9 +3,9 @@
 A from-scratch reinforcement learning framework in Rust for training Rocket League bots with PPO.
 
 - **Simulation**: [RocketSim](https://crates.io/crates/rocketsim): thousands of arenas stepped in parallel on the CPU, in all five game modes and any team size from 1v1 to 3v3.
-- **Learning**: PPO with separate policy and value networks. It is written by hand with no ML framework: a CPU MLP with explicit backprop, plus its own CUDA kernels (GEMM, losses, sampling, Adam) called through raw CUDA driver API bindings.
+- **Learning**: PPO with separate policy/value networks or a shared actor/critic trunk. It is written by hand with no ML framework: a CPU MLP with explicit backprop, plus its own CUDA kernels (GEMM, losses, sampling, Adam) called through raw CUDA driver API bindings.
 - **Throughput**: collection overlaps training, CPU env stepping is pipelined with GPU inference, inference is replayed as CUDA graphs, and the rollout stays on the GPU end to end.
-- **Numerics**: compensated (double-word) sums everywhere, and GPU kernels that reproduce the CPU reference bit for bit where it matters. All of this is covered by tests.
+- **Numerics**: ordered FP32 matrix products, compensated reductions, and GPU kernels that reproduce the CPU reference bit for bit where it matters. All of this is covered by tests.
 
 ---
 
@@ -237,8 +237,13 @@ When every reward is zero-sum (`opp_scale = 1`), the mean episode return is 0 by
 | `clip` | `0.2` | PPO ratio clip ε |
 | `ent_coef` | `0.01` | Entropy bonus |
 | `policy_lr`, `value_lr` | `5e-4` | Adam learning rates (β = 0.9 / 0.999, ε = 1e-8) |
+| `shared_network` | `false` | Share every hidden layer, with one combined actor/value output, joint gradient clipping and one Adam state |
+| `shared_value_coef` | `1.0` | Value-gradient weight in the shared objective, applied once before joint clipping |
 | `max_grad_norm` | `0.5` | Global gradient-norm clip, applied per network |
-| `target_kl` | `0.03` | Stop the remaining epochs when an epoch's mean approx-KL exceeds 1.5 × this. Omit the key to disable. |
+| `target_kl` | `0.03` | Stop policy updates when checked approx-KL exceeds 1.5 × this. The Rust API can disable the guard with `None`. |
+| `kl_check_minibatch` | `false` | Check before each minibatch update instead of only after each epoch |
+| `continue_critic_after_kl` | `false` | Separate networks only: after finite policy KL rejection, finish the ordinary critic budget without further actor updates |
+| `fresh_gae` | `false` | Prepare values, truncation bootstraps and GAE with the current learner critic before either optimizer updates |
 | `policy_hidden`, `value_hidden` | `[512, 512]` | Hidden layer widths |
 | `activation` | `"relu"` | `relu`, `leaky_relu` (slope 0.01) or `tanh` |
 | `normalize_obs` | `true` | Running mean/std normalization of observations, clipped to ±10 |
@@ -249,7 +254,28 @@ When every reward is zero-sum (`opp_scale = 1`), the mean episode return is 0 by
 
 Advantages are always normalized to mean 0 and std 1 over the whole rollout.
 
-Sizing example (`configs/soccar_1v1.toml`): 2048 arenas × 2 cars = 4096 agents, and `steps_per_iter = 25` gives 102,400 samples per iteration. `minibatch_size = 25600` then means 4 gradient steps per epoch.
+`continue_critic_after_kl` and `fresh_gae` remain opt-in. Compare variants with fixed seeds,
+fresh checkpoint directories and the same interaction budget. These choices change the
+learning algorithm, not FP32 precision.
+
+Shared mode is fully GPU-resident in `train`, including overlapping collection, pipelining and
+inference graphs. It requires identical actor/critic hidden shapes and equal initial learning
+rates. Its objective is `policy_loss + shared_value_coef * value_loss`, with one global gradient
+clip and one optimizer. A KL stop freezes both heads and the trunk, so combining
+`shared_network = true` with `continue_critic_after_kl = true` is rejected. Adaptive LR, if enabled,
+adjusts the common optimizer. `fresh_gae` works in either architecture; it does not remove actor
+policy lag and costs another shared forward when replacing cached collection values.
+
+The ready-to-run shared configuration is [`configs/soccar_1v1_shared.toml`](configs/soccar_1v1_shared.toml).
+It keeps the tested 4096-arena / 4×1024 setup and writes to its own
+`checkpoints/soccar_1v1_shared` directory. The original separate configuration is unchanged.
+Use separate consoles for training and watching:
+
+- Train or resume a shared run: `train.bat configs\soccar_1v1_shared.toml`
+- Watch after the first saved checkpoint: `viz.bat checkpoints\soccar_1v1_shared`
+- Save and stop that run: `stop.bat checkpoints\soccar_1v1_shared`
+
+Sizing example (`configs/soccar_1v1.toml`): 4096 arenas × 2 cars = 8192 agents, and `steps_per_iter = 25` gives 204,800 samples per iteration. `minibatch_size = 25600` then means 8 gradient steps per epoch.
 
 ### Output, checkpoints and stopping
 
@@ -259,7 +285,8 @@ Everything is written to `checkpoint_dir`:
 |---|---|
 | `snapshots/<iteration>-<id>/` | One complete checkpoint per save (the newest 2 are kept): |
 | &nbsp;&nbsp;`policy.mlp`, `value.mlp` | Network shapes, activations and parameters (`rlf_nn::io` format) |
-| &nbsp;&nbsp;`policy.adam`, `value.adam` | Adam first/second moments and step count |
+| &nbsp;&nbsp;`policy.adam`, `value.adam` | Separate mode: Adam first/second moments and accepted-step counts |
+| &nbsp;&nbsp;`shared.adam` | Shared mode: one physical optimizer for trunk and both heads; replaces the two separate optimizer files |
 | &nbsp;&nbsp;`state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
 | &nbsp;&nbsp;`rng.bin` | Random-stream states (sampling, shuffling), so a resumed run continues them |
 | `latest` | Name of the newest complete snapshot |
@@ -267,7 +294,13 @@ Everything is written to `checkpoint_dir`:
 
 A save writes a whole new snapshot folder first and only then switches `latest` to it (written to a temporary name and renamed), so a crash mid-save leaves the previous snapshot in use. Older checkpoints with the files directly in `checkpoint_dir` still load.
 
-Resuming requires the network shapes in the config to match the checkpoint. Learning rates and other hyperparameters can be changed between runs.
+Resuming requires matching architecture, full network shapes and activations. Shared and separate
+training checkpoints are not silently converted: use a new `checkpoint_dir` when changing mode.
+Mixed or incomplete optimizer layouts are rejected before model mutation. Fixed learning-rate
+overrides in the current config remain authoritative; adaptive schedules resume the saved rate
+within their configured bounds. Shared snapshots still export ordinary `policy.mlp` and
+`value.mlp` inference models, so `play`, `eval`, RLBot and CPU-only `load_policy` need no shared
+optimizer knowledge.
 
 **Stopping cleanly** (each option finishes the current iteration, saves and exits):
 - Press `q`, `Esc` or `Ctrl+C` in the dashboard (`s` saves without stopping), or
@@ -308,6 +341,16 @@ With `[wandb] enabled = true`, the train app starts a small Python bridge (`wand
 | `log_every` | `1` | One point per N iterations: episodes and goals are added up, everything else averaged |
 
 Logged per point, with total steps as the x-axis: `speed/` (sps, collection and training speed), `time/` (iteration, collection, physics, inference, training), `game/` (episodes, goals per team, mean and blue return, episode length in seconds), `learn/` (policy and value loss, entropy, approx KL, clip fraction, explained variance, gradient norms, epochs run) and `reward/<name>` per reward component. The run config holds the whole config file plus resolved values (seed, agents, network sizes, GPU).
+
+Optimizer work is reported separately: `learn/policy_epochs`, `learn/value_epochs`,
+`learn/policy_minibatches` and `learn/value_minibatches` replace the ambiguous
+`learn/epochs` and `learn/minibatches`. Epoch counts mean epochs with at least one counted
+minibatch. W&B averages these per-iteration counts within a logging window; the console
+summary sums them over its window. The dashboard's `ep` and `mb` pairs are actor/critic.
+A high SPS during a KL-stopped iteration is not evidence of faster learning.
+Separate mode counts optimizer submissions; shared mode counts accepted joint updates for both
+heads. Both shared gradient-norm metrics describe the same joint norm, not two independent norms.
+Epoch-level checks do not roll back earlier updates.
 
 ---
 
@@ -354,6 +397,40 @@ cargo run --release -p bench -- <command> [--key value ...]
 | `gpu` | GPU MLP forward / forward+backward+Adam samples/s | `--batch 16384`, `--seconds 3` |
 | `contention` | Inference latency while training runs on another stream | none |
 | `kernels` | GEMM throughput at the shapes a training minibatch runs | `--rows 32768`, `--shapes` |
+| `learner` | Synthetic two-network minibatch replay, with and without per-kernel timing synchronization | `--rows 25600`, `--width 1024`, `--depth 4`, `--reps 6` |
+| `ppo` | Production trainer on seeded CartPole: interactions and time to the training episode-length threshold | `--seeds 5`, `--iterations 80`, `--shared 0`, `--shared-value-coef 1`, `--continue-critic 0`, `--fresh-gae 0`, `--epochs 8`, `--minibatch 2048`, `--agents 64`, `--steps 128`, `--width 64`, `--depth 2` |
+| `shared` | Shared-trunk versus separate actor/critic under the same synchronous reference PPO loop | `--shared 0\|1`, `--env cartpole\|soccar`, `--seeds 5`, `--iterations 80`, `--width 64`, `--depth 2`, `--value-coef 1`, `--eval-steps`, `--measure-only 0`, `--reps 20` |
+
+`bench ppo --shared 1` exercises the real production path. In contrast, `bench shared` remains
+an isolated synchronous reference experiment, not a training checkpoint format. Its alternatives
+use host PPO losses: shared mode combines actor and weighted value gradients before one joint
+clip/Adam step; separate mode clips and optimizes independently. Every hidden layer is shared
+in the shared alternative. Both stop on KL. Its `--target-kl` is the direct rejection threshold.
+Held-out evaluation freezes normalization, uses independent seeds and reports unfinished
+episodes as censored.
+
+```sh
+# Same five seeds and fixed training budget, different actor/critic architecture
+cargo run --release -p bench -- shared --shared 0 --seeds 5 --iterations 80
+cargo run --release -p bench -- shared --shared 1 --seeds 5 --iterations 80
+
+# Production-sized network work only; repeat with --shared 1
+cargo run --release -p bench -- shared --shared 0 --env soccar --width 1024 --depth 4 --minibatch 25600 --measure-only 1 --reps 12
+
+# Independent learning variants and sample-reuse/minibatch sweeps
+cargo run --release -p bench -- ppo --fresh-gae 1 --continue-critic 1 --seeds 5
+cargo run --release -p bench -- ppo --epochs 4 --minibatch 1024 --seeds 5
+
+# Real GPU-resident shared trainer, with and without current-critic targets
+cargo run --release -p bench -- ppo --shared 1 --seeds 5
+cargo run --release -p bench -- ppo --shared 1 --fresh-gae 1 --seeds 5
+```
+
+The network-only probe includes host input/output/gradient transfers but excludes physics and PPO
+loss evaluation; fixed output gradients measure compute cost, not learning quality. The Soccar
+reference experiment prints its reward and termination settings, which differ from the production
+config. Do not compare its reported throughput directly with `train` SPS, or treat self-play goals
+as an opponent win rate. CartPole results likewise do not establish Rocket League playing strength.
 
 ---
 
@@ -395,7 +472,7 @@ Orange sees the field rotated 180° about Z, so both teams always attack +Y. Boo
 
 ### PPO
 
-Standard clipped-surrogate PPO (Schulman et al. 2017) with separate policy and value MLPs:
+Standard clipped-surrogate PPO (Schulman et al. 2017), with separate MLPs by default or an optional shared trunk:
 
 - **Initialization**: orthogonal with gain √2 for hidden layers. The policy output uses gain 0.01, giving a near-uniform initial action distribution; the value output uses 1.0.
 - **Policy loss**: `−mean(min(r·A, clip(r, 1±ε)·A)) − ent_coef·mean(H)`, with gradients derived by hand with respect to the logits. They are checked against finite differences in f64.
@@ -404,8 +481,8 @@ Standard clipped-surrogate PPO (Schulman et al. 2017) with separate policy and v
 - **Truncation**: when an episode is cut by a timeout, `γ·V(final_obs)` is added to the last reward and the step is marked done. This treats the cut as "the future would have been worth V" rather than "the future is worth 0".
 - **Reward scaling**: rewards are divided by the running RMS of each agent's discounted return. RMS rather than std, so a constant reward doesn't divide by ~0.
 - **Observation normalization**: running per-feature mean and std (merged exactly across parallel chunks), applied as `clip((x − μ)/σ, ±10)`.
-- **Early stopping**: after each epoch, if the mean approx-KL is above 1.5 × `target_kl`, the remaining epochs are skipped.
-- **Gradient safety**: each network's gradient is clipped to `max_grad_norm`, and an update with a non-finite gradient norm is skipped entirely. Both happen on the GPU.
+- **Early stopping**: checked approximate KL above 1.5 × `target_kl` stops further actor updates. `kl_check_minibatch` checks before updates; otherwise checking happens after each epoch. With separate networks, `continue_critic_after_kl` can leave the remaining fixed-target critic budget intact. Shared mode stops both heads and the trunk. Nonfinite rejection never permits critic-only continuation.
+- **Gradient safety**: gradients are clipped per network or jointly in shared mode. A nonfinite-gradient rejection preserves parameters, moments **and Adam's accepted-step count**; the following valid update does not consume a missing step's bias correction. Shared updates also reject nonfinite policy/value loss statistics on the GPU.
 
 ### The training loop and its parallelism
 
@@ -419,7 +496,7 @@ iteration k:   ┌ worker thread: collect rollout k+1 (CPU physics + GPU inferen
                then sync the collector's network copy from the learner
 ```
 
-An iteration costs max(collect, train) instead of their sum. Rollout k+1 is collected by the policy from before update k. That is valid for PPO because the stored log-probabilities come from the policy that actually acted, which is exactly what the importance ratio needs.
+An iteration costs approximately max(collect, train) instead of their sum. Rollout k+1 is collected by the policy from before update k. Stored behavior log-probabilities provide the action importance ratios, but do not eliminate policy lag or its learning tradeoffs; KL checks monitor that drift.
 
 **Pipelining** (`pipeline = true`) splits the arenas into halves A and B at an arena boundary:
 
@@ -439,9 +516,15 @@ While the CPU steps one half with its fresh actions, the GPU computes the other 
 
 With `cuda_graphs = true`, steps 1–5 for each half are recorded once (on the second run, when every buffer has its final size) and replayed as a single graph launch instead of ~14 separate submissions. If capture fails, the trainer notes it and falls back to normal launches.
 
-**After collection**, the value net runs once over the whole rollout in 16k-row chunks. That is more efficient than a small forward every step, and gives the same result because the parameters don't change during collection. GAE and advantage normalization then run on the CPU.
+**Value targets**: separate mode evaluates the frozen collector critic in 16k-row chunks after
+collection. Shared mode already produces values alongside action logits, so it reuses those
+values and runs only the missing truncation/last-state forwards. Shared bootstrap batches stay
+within a warmed inference batch to preserve captured workspace addresses. With `fresh_gae`,
+the collector retains scaled rewards and historically normalized bootstrap observations; the
+learner prepares targets once using its current critic before optimization. Shared fresh mode
+does not store/copy the stale collection values it will replace. True terminations never bootstrap.
 
-**Training** never copies observations back to the host. Each minibatch is gathered on the GPU from the rollout using a shuffled index buffer. Then the forward pass, loss kernel, backward pass, gradient-norm/clip/finite gate and Adam step are all queued without waiting. The per-minibatch statistics are downloaded once per epoch, and that is also where the KL early stop is checked.
+**Training** never copies observations back to the host. Each minibatch is gathered on the GPU from the rollout using a shuffled index buffer. Forward, loss, backward, gradient-norm/clip/finite gate and Adam run on the GPU. Statistics are downloaded once per epoch; optional pre-minibatch KL checks additionally download the policy statistics before backward/Adam. Actor and critic losses are sample-weighted independently when their accepted update counts differ.
 
 **GPU scheduling**: every OS thread gets its own non-blocking CUDA stream, so collection and training run concurrently on the GPU. While both are active, the collector uses high-priority streams and the learner submits in finer-grained chunks, so latency-bound inference isn't stuck behind a long training queue.
 
@@ -451,16 +534,17 @@ With `cuda_graphs = true`, steps 1–5 for each half are recorded once (on the s
 
 **`rlf-cuda` (GPU)**:
 - `driver.rs`: minimal hand-written CUDA driver API bindings (context, module, memory, streams, launches, graph capture). There is no `cudarc` or CUDA runtime dependency. `DeviceBuffer<T>` (4-byte elements) and pinned `HostBuffer<T>` provide synchronous and explicitly-unsafe async transfers.
-- `kernels/nn.cu`: tiled GEMM in all four transpose layouts, with 64×64 tiles at 256 threads and wide 128×128 tiles at 512 threads for wide layers. There is a deterministic split-k reduction for long inner dimensions, and fused epilogues (bias + activation in the forward; activation derivative + bias-gradient column sums in the backward). It also contains the elementwise, reduction, Adam, PPO loss, normalization and sampling kernels.
+- `kernels/nn.cu`: tiled GEMM in all four transpose layouts, with 128×64 and 128×128 tiles at 256 or 512 threads. Aligned Tn weight gradients use direct 16-byte asynchronous global-to-shared copies on compute capability 8.0+, preserving the same two stages, FMA/fold order and reductions; unsupported alignment uses register staging. There is deterministic split-k reduction for long inner dimensions, and fused epilogues (bias + activation in the forward; activation derivative + bias-gradient column sums in the backward). It also contains the elementwise, reduction, Adam, PPO loss, normalization and sampling kernels.
 - `GpuMlp`: the same parameter layout and math as `rlf_nn::Mlp`, with device-resident activations for backprop.
+- `GpuAdam`: the accepted-step counter lives on the GPU. Reusable windows of 1024 native CPU bias coefficients preserve the platform's exact `powi` rounding; ordinary updates have no host readback. Window exhaustion or a beta change synchronizes/refills the cache, while an LR change does not. Scalar preparation is fused into norm control in the production path. Optimizer graph replay beyond its captured window or after replacement is unsupported and fails rather than using stale coefficients; collection/inference graphs are unaffected.
 
 ### Numerical precision
 
 Everything is f32, with the error controlled rather than ignored:
-- Sums use `CompSum`, a double-word compensated sum, on both CPU and GPU. Reductions run in a fixed order, so results are deterministic.
+- Reductions use `CompSum`, a double-word compensated sum, on CPU and GPU. GEMM uses ordered blocked FP32 FMAs and compensated split-K reduction. Async staging changes data movement, not the arithmetic or its order.
 - GAE uses one fused multiply-add per step. Because γλ < 1, earlier errors are damped, so the error stays at a few ulps regardless of rollout length.
 - Log-softmax subtracts the max and sums compensated, so it is accurate for any logit range. Sampling scales the uniform draw by the actual probability total, so inverse-CDF sampling is exact even when probabilities sum to 1 ± ε.
-- GPU kernels that must match the CPU use explicit `_rn` intrinsics. Normalization, sampling, Adam and gradient clipping are bit-identical to their CPU counterparts, which is verified by tests.
+- GPU kernels that must match the CPU use explicit `_rn` intrinsics. Finite normalization, sampling, Adam and gradient clipping match their CPU counterparts bit for bit. Adam coefficients are computed with native host `powi`: replacing it with a different GPU power algorithm can change rounding, even when both return f32.
 
 ---
 
@@ -528,7 +612,11 @@ cargo test -p rlf-ppo --test learn -- --nocapture   # watch PPO learn CartPole
 | `env/tests/env.rs` | Action table validity, pad mirror involution, mirrored goals, team-symmetric kickoff observations, goal detection and attribution, truncation with `final_obs`, same seed gives a bit-identical run, zero-sum shaping, finite observations in every mode | meshes in `collision_meshes/` |
 | `ppo/tests/gpu_collect.rs`, `gpu_loss.rs` | GPU normalization and sampling bit-identical to the CPU (including the RNG stream advancing identically); GPU loss stats and gradients equal the CPU's | GPU |
 | `ppo/tests/learn.rs` | PPO solves CartPole (mean episode length ≥ 450) plain, with overlap, and with overlap + pipeline; checkpoint round trip restores the policy exactly; CUDA graphs don't change results | GPU |
-| unit tests in `ppo` | Policy-loss gradient vs finite differences, GAE vs direct sum, log-softmax extremes, sampling frequencies | — |
+| unit tests in `ppo` | Policy-loss finite differences, GAE reference, independent KL stopping and sample-weighted statistics, fresh-critic historical bootstraps and no-lag equivalence, distribution boundaries | GPU for trainer tests |
+| `bench` shared-network tests | CPU/GPU shared gradients and Adam moments, finite differences, value-gradient interference with actor, timeout normalization and termination precedence | GPU for network tests |
+| `cuda/tests/adam_clock.rs`, CUDA scalar tests | Rejected-step clock preservation, valid recovery, native coefficient parity, refill boundaries, beta/LR changes and large restored clocks | GPU |
+| `ppo` shared trainer and checkpoint tests | Joint gradients, KL/nonfinite freeze, graph/pipeline/fresh-GAE behavior, shared optimizer roundtrip, mode rejection without mutation and ordinary inference exports | GPU |
+| `ppo/tests/checkpoint_cpu.rs` | Shared and legacy inference exports load without the GPU feature; malformed state is rejected | — |
 
 GPU tests print a note and pass when no CUDA device is available. Building them still requires the CUDA toolkit.
 
@@ -536,9 +624,8 @@ GPU tests print a note and pass when no CUDA device is available. Building them 
 
 ## Known limitations
 
-- **CUDA only**: training needs an NVIDIA GPU. `play` runs on the CPU but still links `rlf-cuda` through `rlf-ppo`, so it needs the CUDA toolkit to build.
+- **CUDA only for training**: training needs an NVIDIA GPU. CPU-only checkpoint/inference loading is supported without the `gpu` feature.
 - **Discrete actions, MLPs only**: no continuous actions, recurrent policies or attention over cars.
 - **Single shared policy**: every agent and team uses the same, current policy. There is no opponent pool or self-play against past versions.
-- **Resuming isn't bit-reproducible**: network, optimizer and normalization state are restored, but RNG streams and the reward scaler's per-agent running returns are not.
-- **Checkpoint set**: each file is replaced atomically, but not the set of files as a whole. A crash during a save can leave files from two consecutive iterations.
+- **Resuming isn't trajectory-bit-reproducible**: networks, optimizers, normalization and RNG streams are restored, but arena state and the reward scaler's per-agent running returns restart with the new environments.
 - **`target-cpu=native`** binaries are tied to the CPU family they were built on.

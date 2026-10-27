@@ -1,0 +1,80 @@
+# Shared-trunk production training: train.bat configs\soccar_1v1_shared.toml
+# Uses its own checkpoints. Separate-network checkpoints cannot be converted by resuming.
+# Create STOP in checkpoint_dir to save and exit cleanly.
+
+seed = -1
+meshes = "collision_meshes"
+checkpoint_dir = "checkpoints/soccar_1v1_shared"
+checkpoint_every = 20
+resume = true
+tick_skip = 6
+tui = false
+tui_fps = 2
+
+[[arenas]]
+mode = "soccar"
+blue = 1
+orange = 1
+count = 4096
+
+[episodes]
+timeout_seconds = 300.0
+no_touch_seconds = 15.0
+kickoff_weight = 1.0
+random_weight = 1.0
+
+[rewards]
+team_spirit = 0.0
+opp_scale = 0.0
+goal = 250.0
+touch = [5.0, 0.0, 0.0]
+touch_height_bonus = 0.5
+vel_to_ball = 2.0
+ball_to_goal = 6.0
+face_ball = 0.0
+speed = 0.0
+save_boost = 0.5
+boost_pickup = 20.0
+demo = 0.5
+air = 0.5
+
+[ppo]
+shared_network = true
+shared_value_coef = 1.0
+# One shared optimizer: hidden shapes and initial learning rates must match.
+# Critic-only updates would move the actor through the shared trunk, so they are disabled.
+continue_critic_after_kl = false
+fresh_gae = false
+steps_per_iter = 25       # 8192 agents x 25 = 204800 transitions
+minibatch_size = 25600    # 8 joint updates per full epoch
+epochs = 1
+gamma = 0.99
+gae_lambda = 0.95
+clip = 0.2
+ent_coef = 0.01
+policy_lr = 1e-4
+value_lr = 1e-4
+max_grad_norm = 0.5
+target_kl = 0.03
+kl_check_minibatch = true
+adaptive_policy_lr = false
+policy_lr_min = 1e-5
+policy_lr_max = 3e-4
+policy_hidden = [1024, 1024, 1024, 1024]
+value_hidden = [1024, 1024, 1024, 1024]
+activation = "leaky_relu"
+normalize_obs = true
+scale_rewards = true
+overlap = true
+pipeline = true
+cuda_graphs = true
+
+[wandb]
+enabled = true
+project = "rlf"
+entity = ""
+name = "rlf shared run"
+group = ""
+tags = ["shared"]
+python = "python"
+log_every = 2

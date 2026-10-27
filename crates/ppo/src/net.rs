@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 pub struct Net {
     pub mlp: GpuMlp,
-    shape: Mlp,
     grads: DeviceBuffer<f32>,
     pub adam: GpuAdam,
     scratch: Scratch,
@@ -30,7 +29,6 @@ impl Net {
             d_out: DeviceBuffer::zeros(gpu, 0),
             out: Vec::new(),
             batch: 0,
-            shape: mlp,
         }
     }
 
@@ -85,14 +83,12 @@ impl Net {
         assert!(d_out.len() >= self.batch * self.out_dim());
         let gpu = self.mlp.gpu().clone();
         self.mlp.backward(d_out, &mut self.grads, false);
-        let n = self.grads.len();
-        ops::norm_ctl(&gpu, &mut self.scratch, n, self.grads.ptr(), max_grad_norm, ctl);
-        self.adam.step_ctl(&gpu, &mut self.mlp.params, &self.grads, ctl);
+        self.adam.step_clipped(&gpu, &mut self.scratch, &mut self.mlp.params, &self.grads, max_grad_norm, ctl);
     }
 
     /// Copy of the current parameters as a CPU network
     pub fn to_cpu(&self) -> Mlp {
-        let mut m = self.shape.clone();
+        let mut m = Mlp::new(self.mlp.dims(), self.mlp.hidden_act, self.mlp.output_act);
         self.mlp.download_into(&mut m);
         m
     }

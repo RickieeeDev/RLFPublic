@@ -118,8 +118,10 @@ macro_rules! kernels {
 }
 
 kernels!(
-    gemm_nt, gemm_nn, gemm_tn, gemm_tt, gemm_nt_w, gemm_nn_w, gemm_tn_w, gemm_tt_w, gemm_nt_x, gemm_nn_x, gemm_tn_x, gemm_tt_x, gemm_reduce, act_backward, adam_step, scale, col_sums_partial, col_sums_final, sumsq_partial, gather_rows,
+    gemm_nt, gemm_nn, gemm_tn, gemm_tt, gemm_nt_w, gemm_nn_w, gemm_tn_w, gemm_tt_w, gemm_nt_x, gemm_nn_x, gemm_tn_x, gemm_tt_x, gemm_reduce, act_backward, scale, col_sums_partial, col_sums_final, sumsq_partial, gather_rows,
+    gemm_tn_async, gemm_tn_async_w, gemm_tn_async_x,
     ppo_policy_loss, ppo_value_loss, normalize_obs, sample_actions, reduce_block_stats, norm_clip_ctl, adam_step_ctl,
+    adam_prepare, adam_finite_partial, adam_prepare_flags, norm_clip_adam_ctl, split_actor_value, pack_actor_value_grads,
 );
 
 /// This thread's stream per Gpu instance. On thread exit, streams of a Gpu that still exists are
@@ -177,6 +179,7 @@ pub fn use_high_priority_streams() {
 pub(crate) enum Arg {
     I(i32),
     F(f32),
+    U(u64),
     /// Device pointer (0 = null)
     P(DevPtr),
 }
@@ -317,6 +320,7 @@ impl Gpu {
             .map(|a| match *a {
                 Arg::I(v) => v as u32 as u64,
                 Arg::F(v) => v.to_bits() as u64,
+                Arg::U(v) => v,
                 Arg::P(p) => p,
             })
             .collect();
