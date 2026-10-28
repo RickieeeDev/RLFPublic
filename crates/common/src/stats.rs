@@ -36,6 +36,19 @@ impl RunningStats {
         (self.var(i) + eps).sqrt()
     }
 
+    /// Down-weights the samples so far to count as `max` samples (mean and variance unchanged), so
+    /// that later batches carry more weight. No-op at or below `max`.
+    pub fn cap_count(&mut self, max: u64) {
+        if self.count <= max {
+            return;
+        }
+        let r = max as f32 / self.count as f32;
+        for m in &mut self.m2 {
+            *m = CompSum { sum: m.sum * r, comp: m.comp * r };
+        }
+        self.count = max;
+    }
+
     /// Adds a row-major batch of `rows` samples of `dim` features.
     pub fn update(&mut self, data: &[f32], rows: usize) {
         if rows == 0 {
@@ -144,6 +157,17 @@ mod tests {
             assert_eq!(back.mean(i).to_bits(), rs.mean(i).to_bits());
             assert_eq!(back.var(i).to_bits(), rs.var(i).to_bits());
         }
+    }
+
+    #[test]
+    fn capped_count_keeps_the_moments_and_weights_new_samples_more() {
+        let mut rs = RunningStats::new(1);
+        rs.update(&[1.0, 3.0, 1.0, 3.0], 4);
+        rs.cap_count(2);
+        assert_eq!((rs.count, rs.mean(0), rs.var(0)), (2, 2.0, 1.0));
+        // Two new samples now weigh as much as the four old ones
+        rs.update(&[6.0, 6.0], 2);
+        assert_eq!(rs.mean(0), 4.0);
     }
 
     #[test]

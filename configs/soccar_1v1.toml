@@ -6,7 +6,7 @@ meshes = "collision_meshes"
 checkpoint_dir = "checkpoints/soccar_1v1"
 checkpoint_every = 20     # iterations
 resume = true             # continue from checkpoint_dir if it has a checkpoint
-tick_skip = 8            # physics ticks (120 Hz) per decision
+tick_skip = 6            # physics ticks (120 Hz) per decision
 tui = false                # live dashboard (q = save & quit, s = save now); false = plain lines
 tui_fps = 2               # dashboard redraws per second (lower = more CPU left for the sim)
 
@@ -15,7 +15,13 @@ tui_fps = 2               # dashboard redraws per second (lower = more CPU left 
 mode = "soccar"
 blue = 1
 orange = 1
-count = 4096              # many arenas: per-step overheads are shared by more agents
+count = 1024              # many arenas: per-step overheads are shared by more agents
+
+[[arenas]]
+mode = "soccar"
+blue = 2
+orange = 2
+count = 4096  
 
 [episodes]
 timeout_seconds = 300.0   # truncate after this much game time
@@ -29,34 +35,43 @@ random_weight = 1.0
 # opponents' touch reward subtracted
 team_spirit = 0.0         # default: 0 = own reward, 1 = team average
 opp_scale = 0.0           # default: 1 = zero-sum (subtract the opponents' mean)
-goal = 0.0
-touch = 0.0
+goal = 250.0
+touch = [5.0, 0.3, 0.5]
 touch_height_bonus = 0.0
-vel_to_ball = 0.0
-ball_to_goal = 0.0
+vel_to_ball = 0.5
+ball_to_goal = [3.0, 0.4, 0.3]
 face_ball = 0.0
 speed = 0.0
 save_boost = 0.0
-boost_pickup = 0.0
+boost_pickup = 50.0
 demo = 0.0
-air = 0.0
+air = 0.75
+kickoff = [1.0, 0.5, 0.0]
+kickoff_penalty = 1.0
+air_dribble = 5.0
+air_dribble_roll_bonus = 0.75
+air_dribble_height_bonus = 0.0
+air_dribble_finish_bonus = 10.0
+air_dribble_glue_penalty = 1.0
 
 [ppo]
+continue_critic_after_kl = false
+fresh_gae = false
 steps_per_iter = 50       # per agent: 4096 agents x 25 = 102,400 steps per iteration
 epochs = 1
 minibatch_size = 51200    # 4 updates per epoch
-gamma = 0.99
+gamma = 0.991
 gae_lambda = 0.95
 clip = 0.2
-ent_coef = 0.01
+ent_coef = 0.015
 policy_lr = 1e-4
 value_lr = 1e-4
 max_grad_norm = 0.5
-target_kl = 0.03
+target_kl = 0.02
 kl_check_minibatch = true # stop before another update once the policy has drifted too far
 adaptive_policy_lr = true # optional KL-based LR adaptation; enable for a controlled comparison
-policy_lr_min = 1e-5
-policy_lr_max = 3e-4
+policy_lr_min = 7e-5
+policy_lr_max = 2e-4
 shared_network = true    # one network: policy and value share the hidden layers
 shared_value_coef = 1.0
 policy_hidden = [1024, 1024, 1024, 1024]

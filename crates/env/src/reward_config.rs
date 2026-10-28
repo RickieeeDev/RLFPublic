@@ -51,6 +51,13 @@ pub struct RewardConfig {
     pub speed: RewardSpec,
     pub save_boost: RewardSpec,
     pub boost_pickup: RewardSpec,
+    pub kickoff: RewardSpec,
+    pub kickoff_penalty: f32,
+    pub air_dribble: RewardSpec,
+    pub air_dribble_roll_bonus: f32,
+    pub air_dribble_height_bonus: f32,
+    pub air_dribble_finish_bonus: f32,
+    pub air_dribble_glue_penalty: f32,
     pub demo: RewardSpec,
     pub air: RewardSpec,
 }
@@ -69,6 +76,13 @@ impl Default for RewardConfig {
             speed: RewardSpec::weight(0.0),
             save_boost: RewardSpec::weight(0.0),
             boost_pickup: RewardSpec::weight(0.0),
+            kickoff: RewardSpec::weight(0.0),
+            kickoff_penalty: 1.0,
+            air_dribble: RewardSpec::weight(0.0),
+            air_dribble_roll_bonus: 0.5,
+            air_dribble_height_bonus: 0.0,
+            air_dribble_finish_bonus: 2.0,
+            air_dribble_glue_penalty: 1.0,
             demo: RewardSpec::weight(0.0),
             air: RewardSpec::weight(0.0),
         }
@@ -92,6 +106,9 @@ impl RewardConfig {
         add(self.speed, Box::new(SpeedReward));
         add(self.save_boost, Box::new(SaveBoostReward));
         add(self.boost_pickup, Box::new(BoostPickupReward::default()));
+        add(self.kickoff, Box::new(KickoffReward::new(self.kickoff_penalty)));
+        let air_dribble = AirDribbleReward::new(self.air_dribble_roll_bonus, self.air_dribble_height_bonus, self.air_dribble_finish_bonus, self.air_dribble_glue_penalty);
+        add(self.air_dribble, Box::new(air_dribble));
         add(self.demo, Box::new(DemoReward::default()));
         add(self.air, Box::new(AirReward));
         let combined = CombinedReward::new(Vec::new()).with_team_shaping(self.team_spirit, self.opp_scale);

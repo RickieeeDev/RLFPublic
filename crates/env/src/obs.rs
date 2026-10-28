@@ -35,8 +35,8 @@ const GLOBAL: usize = MODES.len() + 9 + 3 + MAX_PADS + 2 * TILES + CONTROLS;
 ///
 /// Layout: mode one-hot · ball (pos, vel, ang vel) · Heatseeker target, Dropshot charge and target ·
 /// pad active flags (padded to 34) · Dropshot tiles (own side, then opponent's) · own last controls ·
-/// self car (+ ball in the car's local frame) · ally slots · opponent slots (present flag, car,
-/// position and velocity relative to self). Missing slots are all zero.
+/// self car (+ ball in the car's local frame) · ally slots · opponent slots, nearest first (present
+/// flag, car, position and velocity relative to self). Missing slots are all zero.
 #[derive(Clone, Debug, Default)]
 pub struct DefaultObs;
 
@@ -141,12 +141,24 @@ impl ObsBuilder for DefaultObs {
         w.push3(local(b.pos - me.pos, me), POS);
         w.push3(local(b.vel - me.vel, me), VEL);
 
+        // Nearest first, so slot 0 is "the" ally / opponent whatever the team size (ties: lower index)
         for (team_filter, max) in [(true, MAX_ALLIES), (false, MAX_OPPONENTS)] {
+            let mut used = 0u64;
             let mut written = 0;
-            for (j, other) in state.cars.iter().enumerate() {
-                if j == car || (other.team == me.team) != team_filter || written == max {
-                    continue;
+            while written < max {
+                let mut best: Option<(usize, f32)> = None;
+                for (j, other) in state.cars.iter().enumerate() {
+                    if j == car || (other.team == me.team) != team_filter || used >> j & 1 == 1 {
+                        continue;
+                    }
+                    let d = other.pos.distance_squared(me.pos);
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((j, d));
+                    }
                 }
+                let Some((j, _)) = best else { break };
+                used |= 1 << j;
+                let other = &state.cars[j];
                 w.push(1.0);
                 write_car(&mut w, other, inv);
                 w.push3(local(other.pos - me.pos, me), POS);

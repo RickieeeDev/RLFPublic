@@ -413,3 +413,280 @@ fn reward_breakdown_adds_up_to_the_step_reward() {
         }
     }
 }
+
+/// The kickoff reward goes to the first car(s) to touch the ball after a kickoff and the penalty
+/// to the team that didn't touch, once, and never after a random start
+#[test]
+fn kickoff_reward_goes_to_the_first_toucher_once() {
+    use rlf_env::reward::KickoffReward;
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    for (random_start, seed) in [(false, 1), (false, 2), (false, 3), (true, 4)] {
+        let mut arena = Arena::new_with_config(rocketsim::ArenaConfig::new(GameMode::Soccar).with_rng_seed(seed));
+        for team in [Team::Blue, Team::Orange] {
+            arena.add_car(team, rocketsim::CarBodyConfig::OCTANE);
+        }
+        let info = ModeInfo::new(&arena);
+        let mut rng = Rng::new(seed);
+        if random_start {
+            RandomSetter::default().reset(&mut arena, &info, &mut rng);
+        } else {
+            KickoffSetter.reset(&mut arena, &info, &mut rng);
+        }
+        let mut state = GameState::new(&arena);
+        let mut reward = KickoffReward::default();
+        reward.reset(&state, &info);
+        // Blue drives at the ball, orange stays put: blue touches first
+        arena.set_car_controls(0, rocketsim::CarControls { throttle: 1.0, boost: true, ..Default::default() });
+        let (mut total, mut touched) = ([0.0f32; 2], false);
+        for _ in 0..300 {
+            let ball = state.ball.pos;
+            let c = &state.cars[0];
+            let steer = c.right.dot((ball - c.pos).normalize_or_zero()).clamp(-1.0, 1.0);
+            arena.set_car_controls(0, rocketsim::CarControls { throttle: 1.0, boost: true, steer, ..Default::default() });
+            state.clear_events();
+            for _ in 0..8 {
+                for e in arena.step_tick() {
+                    state.record(e);
+                }
+            }
+            state.refresh(&arena);
+            let mut out = [0.0f32; 2];
+            reward.compute(&state, &info, &mut out);
+            if !touched && state.cars.iter().any(|c| c.touched_ball) {
+                touched = true;
+                let expect = if random_start { vec![0.0; 2] } else { vec![1.0, -1.0] };
+                assert_eq!(out.to_vec(), expect, "seed {seed}: the first touch step");
+            }
+            total[0] += out[0];
+            total[1] += out[1];
+        }
+        assert!(touched, "seed {seed}: blue never reached the ball");
+        assert_eq!(total, if random_start { [0.0, 0.0] } else { [1.0, -1.0] }, "seed {seed}: blue wins the kickoff, orange is penalized");
+    }
+}
+
+/// Scripted 1v1 soccar steps for the air dribble reward: blue airborne mid-field, nose 45° up,
+/// the ball just above the nose
+struct DribbleScript {
+    state: GameState,
+    info: ModeInfo,
+    reward: rlf_env::reward::AirDribbleReward,
+}
+
+const DRIBBLE_DT: f32 = 8.0 / 120.0;
+
+impl DribbleScript {
+    fn new() -> Self {
+        let forward = Vec3A::new(0.0, 1.0, 1.0).normalize();
+        let car = |team, pos| CarData {
+            team,
+            pos,
+            vel: Vec3A::ZERO,
+            ang_vel: Vec3A::ZERO,
+            forward,
+            right: Vec3A::X,
+            up: Vec3A::new(0.0, -1.0, 1.0).normalize(),
+            boost: 50.0,
+            on_ground: false,
+            has_flip_or_jump: false,
+            is_demoed: false,
+            is_supersonic: false,
+            controls: Default::default(),
+            touched_ball: false,
+            demos_inflicted: 0,
+            got_demoed: false,
+            bumps_inflicted: 0,
+            boost_pickups: 0,
+        };
+        let blue = Vec3A::new(0.0, 0.0, 700.0);
+        let state = GameState {
+            mode: GameMode::Soccar,
+            tick: 1000,
+            cars: vec![car(Team::Blue, blue), car(Team::Orange, Vec3A::new(0.0, 3000.0, 17.0))],
+            ball: BallData { pos: blue + Vec3A::new(0.0, 0.6, 0.8) * 150.0, vel: Vec3A::ZERO, ang_vel: Vec3A::ZERO, hs_target_dir: 0.0, ds_charge: 0, ds_target_dir: 0.0 },
+            pads_active: Vec::new(),
+            pad_cooldowns: Vec::new(),
+            tiles: Vec::new(),
+            goal_scored_by: None,
+            last_touch: None,
+        };
+        let info = ModeInfo::for_mode(GameMode::Soccar);
+        let mut reward = rlf_env::reward::AirDribbleReward::new(0.5, 0.0, 2.0, 1.0);
+        reward.reset(&state, &info);
+        Self { state, info, reward }
+    }
+
+    /// One step of 8 ticks: `f` sets up the step's state; the ball rests unless it changes that
+    fn step(&mut self, f: impl FnOnce(&mut GameState)) -> [f32; 2] {
+        self.state.tick += 8;
+        self.state.clear_events();
+        self.state.ball.vel = Vec3A::ZERO;
+        f(&mut self.state);
+        let mut out = [0.0; 2];
+        self.reward.compute(&self.state, &self.info, &mut out);
+        out
+    }
+
+    /// Blue taps the ball away at `speed` (relative, along car → ball)
+    fn tap(&mut self, speed: f32) -> f32 {
+        self.step(|s| {
+            s.cars[0].touched_ball = true;
+            s.last_touch = Some(0);
+            s.ball.vel = s.cars[0].vel + (s.ball.pos - s.cars[0].pos).normalize() * speed;
+        })[0]
+    }
+
+    fn idle(&mut self, steps: usize) -> f32 {
+        (0..steps).map(|_| self.step(|_| {})[0]).sum()
+    }
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-5 * (1.0 + b.abs())
+}
+
+#[test]
+fn air_dribble_pays_taps_and_grows_with_the_chain() {
+    let mut s = DribbleScript::new();
+    assert_eq!(s.tap(500.0), 0.0, "the first tap starts the dribble");
+    assert_eq!(s.idle(3), 0.0);
+    assert!(close(s.tap(500.0), 1.0), "second tap");
+    s.idle(3);
+    assert!(close(s.tap(500.0), 2.0), "third tap");
+    // Chain growth stops at AD_MAX_CHAIN (5)
+    let mut last = 0.0;
+    for _ in 0..6 {
+        s.idle(3);
+        last = s.tap(500.0);
+    }
+    assert!(close(last, 5.0), "capped: {last}");
+}
+
+#[test]
+fn air_dribble_roll_raises_tap_pay_but_pays_nothing_alone() {
+    let mut s = DribbleScript::new();
+    s.state.cars[0].ang_vel = s.state.cars[0].forward * 5.5;
+    assert_eq!(s.idle(20), 0.0, "spinning without taps");
+    s.tap(500.0);
+    s.idle(3);
+    assert!(close(s.tap(500.0), 1.5), "full roll since the last tap: × (1 + roll_bonus)");
+}
+
+#[test]
+fn air_dribble_glueing_is_penalized_and_never_pays() {
+    let mut s = DribbleScript::new();
+    let mut total = 0.0;
+    for _ in 0..30 {
+        // Ball held on the nose, moving with the car
+        total += s.step(|st| {
+            st.cars[0].touched_ball = true;
+            st.cars[0].vel = Vec3A::new(0.0, 500.0, 500.0);
+            st.ball.vel = st.cars[0].vel;
+        })[0];
+    }
+    assert!(close(total, -29.0 * DRIBBLE_DT), "glue penalty per second of held contact: {total}");
+}
+
+#[test]
+fn air_dribble_rejects_weak_early_and_misplaced_touches() {
+    let mut s = DribbleScript::new();
+    s.tap(500.0);
+    s.idle(3);
+    assert_eq!(s.tap(100.0), 0.0, "too soft: no bounce");
+    s.idle(3);
+    assert_eq!(s.tap(500.0), 0.0, "the soft touch ended the dribble: this tap starts a new one");
+    s.idle(1);
+    assert_eq!(s.tap(500.0), 0.0, "too soon after the last contact");
+
+    let mut s = DribbleScript::new();
+    s.tap(500.0);
+    s.idle(3);
+    s.state.ball.pos = s.state.cars[0].pos - s.state.cars[0].forward * 150.0;
+    assert_eq!(s.tap(500.0), 0.0, "ball behind the car");
+}
+
+#[test]
+fn air_dribble_ends_on_landing_contest_timeout_and_world_bounce() {
+    type Breaker = fn(&mut DribbleScript);
+    let breakers: [(&str, Breaker); 4] = [
+        ("landing", |s| {
+            s.step(|st| st.cars[0].on_ground = true);
+            s.state.cars[0].on_ground = false;
+        }),
+        ("opponent touch", |s| {
+            s.step(|st| st.cars[1].touched_ball = true);
+        }),
+        ("timeout", |s| {
+            s.idle(16);
+        }),
+        ("wall bounce", |s| {
+            // Ball flying into the +X wall, then coming back off it
+            s.state.ball.pos = Vec3A::new(4096.0 - 91.25 - 30.0, 0.0, 855.0);
+            s.step(|st| st.ball.vel = Vec3A::new(1000.0, 0.0, 0.0));
+            s.step(|st| st.ball.vel = Vec3A::new(-600.0, 0.0, 0.0));
+            s.state.ball.pos = s.state.cars[0].pos + Vec3A::new(0.0, 0.6, 0.8) * 150.0;
+        }),
+    ];
+    for (what, breaker) in breakers {
+        let mut s = DribbleScript::new();
+        s.tap(500.0);
+        s.idle(3);
+        assert!(close(s.tap(500.0), 1.0), "{what}: second tap");
+        s.idle(1);
+        breaker(&mut s);
+        s.idle(3);
+        assert_eq!(s.tap(500.0), 0.0, "{what} ends the dribble");
+        s.idle(3);
+        assert!(close(s.tap(500.0), 1.0), "{what}: a new dribble's second tap");
+    }
+    // Control: a ball drifting near the wall without bouncing doesn't end it
+    let mut s = DribbleScript::new();
+    s.tap(500.0);
+    s.idle(3);
+    s.state.ball.pos.x = 4096.0 - 91.25 - 30.0;
+    s.step(|st| st.ball.vel = Vec3A::new(1000.0, 0.0, 0.0));
+    s.step(|st| st.ball.vel = Vec3A::new(1000.0, 0.0, -43.0));
+    s.state.ball.pos = s.state.cars[0].pos + Vec3A::new(0.0, 0.6, 0.8) * 150.0;
+    assert!(close(s.tap(500.0), 1.0), "no bounce, dribble still on");
+}
+
+#[test]
+fn air_dribble_goal_pays_the_finish_bonus() {
+    let mut s = DribbleScript::new();
+    s.tap(500.0);
+    s.idle(3);
+    s.tap(500.0);
+    s.idle(3);
+    s.tap(500.0);
+    let out = s.step(|st| st.goal_scored_by = Some(Team::Blue));
+    assert!(close(out[0], 2.0 * 2.0) && out[1] == 0.0, "finish_bonus × chain scale: {out:?}");
+}
+
+/// Ally and opponent slots are filled nearest first
+#[test]
+fn other_car_slots_are_nearest_first() {
+    init_meshes(MESHES, &[GameMode::Soccar]).unwrap();
+    let mut arena = Arena::new_with_config(rocketsim::ArenaConfig::new(GameMode::Soccar).with_rng_seed(1));
+    for team in [Team::Blue, Team::Blue, Team::Blue, Team::Orange, Team::Orange, Team::Orange] {
+        arena.add_car(team, rocketsim::CarBodyConfig::OCTANE);
+    }
+    let info = ModeInfo::new(&arena);
+    let mut rng = Rng::new(2);
+    let obs = DefaultObs;
+    let d = obs.obs_dim();
+    // 2 ally slots then 3 opponent slots of 27 at the end; relative position after flag + car (21)
+    let slot_dist = |o: &[f32], k: usize| {
+        let s = d - 5 * 27 + k * 27 + 21;
+        Vec3A::new(o[s], o[s + 1], o[s + 2]).length()
+    };
+    let mut o = vec![0.0; d];
+    for _ in 0..20 {
+        RandomSetter::default().reset(&mut arena, &info, &mut rng);
+        let state = GameState::new(&arena);
+        for car in 0..6 {
+            obs.build(&state, &info, car, &mut o);
+            assert!(slot_dist(&o, 0) <= slot_dist(&o, 1), "allies");
+            assert!(slot_dist(&o, 2) <= slot_dist(&o, 3) && slot_dist(&o, 3) <= slot_dist(&o, 4), "opponents");
+        }
+    }
+}

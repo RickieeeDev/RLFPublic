@@ -3,7 +3,7 @@
 use crate::mode::{ModeInfo, opponent};
 use crate::GameState;
 use rlf_common::CompSum;
-use rocketsim::{Team, consts};
+use rocketsim::{Team, Vec3A, consts};
 
 pub trait RewardFn: RewardClone + Send {
     fn name(&self) -> &str;
@@ -376,6 +376,219 @@ impl RewardFn for BoostPickupReward {
             }
             *p = c.boost;
         }
+    }
+}
+
+/// After a kickoff, on the first step with a touch: 1 for each car that touched, −penalty_scale
+/// for the cars of a team that didn't touch (they lost the kickoff). Once per episode. An episode
+/// is a kickoff when every car starts at rest (random starts give cars speed). Cars touching on
+/// the same step all get the 1: a step's touches aren't ordered, so it's a tie.
+#[derive(Clone, Debug)]
+pub struct KickoffReward {
+    pub penalty_scale: f32,
+    pending: bool,
+}
+
+impl Default for KickoffReward {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl KickoffReward {
+    pub fn new(penalty_scale: f32) -> Self {
+        Self { penalty_scale, pending: false }
+    }
+}
+
+impl RewardFn for KickoffReward {
+    fn name(&self) -> &str {
+        "kickoff"
+    }
+    fn reset(&mut self, state: &GameState, _: &ModeInfo) {
+        self.pending = state.cars.iter().all(|c| c.vel == Vec3A::ZERO && c.ang_vel == Vec3A::ZERO);
+    }
+    fn compute(&mut self, state: &GameState, _: &ModeInfo, out: &mut [f32]) {
+        if !self.pending || !state.cars.iter().any(|c| c.touched_ball) {
+            return;
+        }
+        self.pending = false;
+        let team_touched = [Team::Blue, Team::Orange].map(|t| state.cars.iter().any(|c| c.team == t && c.touched_ball));
+        for (o, c) in out.iter_mut().zip(&state.cars) {
+            *o = if c.touched_ball {
+                1.0
+            } else if !team_touched[c.team as usize] {
+                -self.penalty_scale
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
+// Air dribble thresholds (seconds, uu, uu/s)
+/// Contact-free time before a touch counts as a new tap
+const AD_MIN_GAP: f32 = 0.2;
+/// Longest time between taps of one dribble
+const AD_MAX_GAP: f32 = 1.0;
+/// Unbroken contact this long ends the dribble
+const AD_GLUE_END: f32 = 0.3;
+/// Speed the ball must leave the car with on a tap
+const AD_BOUNCE_SPEED: f32 = 300.0;
+/// Ball height above resting for a tap to count
+const AD_MIN_HEIGHT: f32 = 200.0;
+/// Taps beyond this don't pay more
+const AD_MAX_CHAIN: u32 = 5;
+/// World-bounce detection: slack to a wall plane, and velocity loss into it that gravity doesn't explain
+const AD_WALL_MARGIN: f32 = 20.0;
+const AD_WALL_DV: f32 = 250.0;
+
+fn secs_to_ticks(s: f32) -> u64 {
+    (s * consts::TICK_RATE).round() as u64
+}
+
+#[derive(Clone, Debug, Default)]
+struct Dribble {
+    /// Taps in the current dribble, 0 if none
+    taps: u32,
+    last_tap: u64,
+    last_touch: Option<u64>,
+    touched_prev: bool,
+    contact_start: u64,
+    roll_sum: f32,
+    roll_steps: u32,
+}
+
+impl Dribble {
+    fn end(&mut self) {
+        self.taps = 0;
+        self.roll_sum = 0.0;
+        self.roll_steps = 0;
+    }
+}
+
+/// Air dribbles made of separate taps. A tap is an airborne touch of a ball at least
+/// `AD_MIN_HEIGHT` up, in front of / above the nose, after `AD_MIN_GAP` without contact, that
+/// sends the ball away from the car at `AD_BOUNCE_SPEED` or more. Tap k ≥ 2 of a dribble pays
+/// (1 + height_bonus · h) · min(k − 1, AD_MAX_CHAIN) · (1 + roll_bonus · roll), h the ball height
+/// (0 at rest, 1 at the ceiling) and roll the mean |spin about the nose| / max spin since the last
+/// tap. A goal from the dribble pays finish_bonus · min(k − 1, AD_MAX_CHAIN). Airborne contact
+/// that lasts across steps (glueing) costs glue_penalty per second, and ends the dribble after
+/// `AD_GLUE_END`. The dribble ends when the car lands, another car touches the ball, the ball gets
+/// low or bounces off the world, a touch is not a tap, or `AD_MAX_GAP` passes without a tap.
+#[derive(Clone, Debug)]
+pub struct AirDribbleReward {
+    pub roll_bonus: f32,
+    pub height_bonus: f32,
+    pub finish_bonus: f32,
+    pub glue_penalty: f32,
+    cars: Vec<Dribble>,
+    prev_tick: u64,
+    prev_ball_pos: Vec3A,
+    prev_ball_vel: Vec3A,
+}
+
+impl Default for AirDribbleReward {
+    fn default() -> Self {
+        Self::new(0.5, 0.0, 2.0, 1.0)
+    }
+}
+
+impl AirDribbleReward {
+    pub fn new(roll_bonus: f32, height_bonus: f32, finish_bonus: f32, glue_penalty: f32) -> Self {
+        Self { roll_bonus, height_bonus, finish_bonus, glue_penalty, cars: Vec::new(), prev_tick: 0, prev_ball_pos: Vec3A::ZERO, prev_ball_vel: Vec3A::ZERO }
+    }
+
+    /// Whether the ball bounced off a wall, the floor or the ceiling during the last `dt` seconds:
+    /// it was headed for one of the field's bounding planes, could have reached it, and lost more
+    /// speed toward it than gravity explains. Curved walls and corners are approximated by the
+    /// planes.
+    fn ball_hit_world(&self, vel: Vec3A, info: &ModeInfo, r: f32, dt: f32) -> bool {
+        let (p, v) = (self.prev_ball_pos, self.prev_ball_vel);
+        let expected = v + Vec3A::Z * (consts::GRAVITY_Z * dt);
+        let e = info.extent;
+        let planes = [(0, 1.0, e.x - r), (0, -1.0, e.x - r), (1, 1.0, e.y - r), (1, -1.0, e.y - r), (2, 1.0, e.z - r), (2, -1.0, -(info.floor_z + r))];
+        planes.iter().any(|&(a, s, limit): &(usize, f32, f32)| {
+            let reach = (s * v[a]).max(0.0).mul_add(dt, s * p[a]);
+            reach >= limit - AD_WALL_MARGIN && s * (expected[a] - vel[a]) > AD_WALL_DV
+        })
+    }
+}
+
+impl RewardFn for AirDribbleReward {
+    fn name(&self) -> &str {
+        "air_dribble"
+    }
+    fn reset(&mut self, state: &GameState, _: &ModeInfo) {
+        self.cars = vec![Dribble::default(); state.num_cars()];
+        self.prev_tick = state.tick;
+        self.prev_ball_pos = state.ball.pos;
+        self.prev_ball_vel = state.ball.vel;
+    }
+    fn compute(&mut self, state: &GameState, info: &ModeInfo, out: &mut [f32]) {
+        self.cars.resize(state.num_cars(), Dribble::default());
+        let ball = &state.ball;
+        let r = consts::ball::get_radius(state.mode);
+        let rest_z = info.floor_z + r;
+        let dt = state.tick.saturating_sub(self.prev_tick) as f32 * consts::TICK_TIME;
+        let touchers = state.cars.iter().filter(|c| c.touched_ball).count();
+        let ball_high = ball.pos.z - rest_z >= AD_MIN_HEIGHT;
+        // With a touch this step the velocity change is the touch's
+        let ball_free = ball_high && (touchers > 0 || !self.ball_hit_world(ball.vel, info, r, dt));
+        let h = ((ball.pos.z - rest_z) / (info.extent.z - rest_z)).clamp(0.0, 1.0);
+        let tick = state.tick;
+
+        for (i, ((o, c), d)) in out.iter_mut().zip(&state.cars).zip(&mut self.cars).enumerate() {
+            let chain_scale = |taps: u32| (taps - 1).min(AD_MAX_CHAIN) as f32;
+            let mut v = 0.0;
+            if d.taps >= 2 && state.goal_scored_by == Some(c.team) && state.last_touch == Some(i) {
+                v += self.finish_bonus * chain_scale(d.taps);
+            }
+            let airborne = !c.on_ground && !c.is_demoed;
+            let contested = touchers > c.touched_ball as usize;
+            if d.taps > 0 && (!airborne || !ball_free || contested || tick - d.last_tap > secs_to_ticks(AD_MAX_GAP)) {
+                d.end();
+            }
+            if d.taps > 0 {
+                d.roll_sum += (c.ang_vel.dot(c.forward).abs() / consts::car::MAX_ANG_SPEED).min(1.0);
+                d.roll_steps += 1;
+            }
+
+            if c.touched_ball {
+                if d.touched_prev {
+                    if airborne && ball_high {
+                        v -= self.glue_penalty * dt;
+                        if tick - d.contact_start >= secs_to_ticks(AD_GLUE_END) {
+                            d.end();
+                        }
+                    }
+                } else {
+                    d.contact_start = tick;
+                    let gap_ok = d.last_touch.is_none_or(|t| tick - t >= secs_to_ticks(AD_MIN_GAP));
+                    let to_ball = (ball.pos - c.pos).normalize_or_zero();
+                    let separation = (ball.vel - c.vel).dot(to_ball);
+                    let tap = airborne && ball_high && !contested && gap_ok && separation >= AD_BOUNCE_SPEED && to_ball.dot(c.forward) > 0.0 && to_ball.dot(c.up) > -0.2;
+                    if tap {
+                        d.taps += 1;
+                        if d.taps >= 2 {
+                            let roll = if d.roll_steps == 0 { 0.0 } else { d.roll_sum / d.roll_steps as f32 };
+                            v += self.height_bonus.mul_add(h, 1.0) * chain_scale(d.taps) * self.roll_bonus.mul_add(roll, 1.0);
+                        }
+                        d.last_tap = tick;
+                        d.roll_sum = 0.0;
+                        d.roll_steps = 0;
+                    } else {
+                        d.end();
+                    }
+                }
+                d.last_touch = Some(tick);
+            }
+            d.touched_prev = c.touched_ball;
+            *o = v;
+        }
+        self.prev_tick = tick;
+        self.prev_ball_pos = ball.pos;
+        self.prev_ball_vel = ball.vel;
     }
 }
 

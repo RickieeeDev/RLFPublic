@@ -460,7 +460,7 @@ Each arena gets its own clone of the reward, terminal and setter prototypes (the
 | Dropshot tiles, own side then opponent side (0 / 0.5 / 1) | 140 |
 | Own previous controls | 8 |
 | Self: position, velocity, angular velocity, forward, up, boost, on ground, has flip, demoed, supersonic, then ball position and velocity in the car's local frame | 26 |
-| 2 ally slots + 3 opponent slots: present flag, car features, position and velocity relative to self in the local frame | 5 × 27 |
+| 2 ally slots + 3 opponent slots, nearest first: present flag, car features, position and velocity relative to self in the local frame | 5 × 27 |
 
 Orange sees the field rotated 180° about Z, so both teams always attack +Y. Boost pads and Dropshot tiles are reordered to their mirrored partners, so each slot means the same place relative to the car's own goal. Missing slots are zero. Positions and velocities are scaled by 1/2300, angular velocity by 1/π, and boost by 1/100.
 
@@ -480,7 +480,7 @@ Standard clipped-surrogate PPO (Schulman et al. 2017), with separate MLPs by def
 - **GAE**: `A_t = δ_t + γλ(1 − d_t)A_{t+1}` computed backward over the rollout, with returns `R = A + V`.
 - **Truncation**: when an episode is cut by a timeout, `γ·V(final_obs)` is added to the last reward and the step is marked done. This treats the cut as "the future would have been worth V" rather than "the future is worth 0".
 - **Reward scaling**: rewards are divided by the running RMS of each agent's discounted return. RMS rather than std, so a constant reward doesn't divide by ~0.
-- **Observation normalization**: running per-feature mean and std (merged exactly across parallel chunks), applied as `clip((x − μ)/σ, ±10)`.
+- **Observation normalization**: running per-feature mean and std (merged exactly across parallel chunks), applied as `clip((x − μ)/max(σ, 0.1), ±10)`. The std floor keeps features that were constant so far (the ally slots of a 1v1 run) from being blown up to the clip when they start varying. The statistics count at most the last ~10M samples (older ones are weighted down), so they follow the current arena mix, e.g. after adding 2v2 to a 1v1 run.
 - **Early stopping**: checked approximate KL above 1.5 × `target_kl` stops further actor updates. `kl_check_minibatch` checks before updates; otherwise checking happens after each epoch. With separate networks, `continue_critic_after_kl` can leave the remaining fixed-target critic budget intact. Shared mode stops both heads and the trunk. Nonfinite rejection never permits critic-only continuation.
 - **Gradient safety**: gradients are clipped per network or jointly in shared mode. A nonfinite-gradient rejection preserves parameters, moments **and Adam's accepted-step count**; the following valid update does not consume a missing step's bias correction. Shared updates also reject nonfinite policy/value loss statistics on the GPU.
 

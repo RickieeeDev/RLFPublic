@@ -41,9 +41,8 @@ fn normalize_matches_cpu_bit_for_bit() {
     norm.apply_in_place(&mut in_place);
     assert!(in_place.iter().zip(&cpu).all(|(a, b)| a.to_bits() == b.to_bits()));
 
-    let mean: Vec<f32> = (0..dim).map(|i| norm.stats.mean(i)).collect();
-    let inv: Vec<f32> = (0..dim).map(|i| 1.0 / norm.stats.std(i, norm.eps)).collect();
-    let (dr, dm, di) = (DeviceBuffer::from_slice(&g, &data), DeviceBuffer::from_slice(&g, &mean), DeviceBuffer::from_slice(&g, &inv));
+    let (mean, inv) = norm.mean_inv_std();
+    let (dr, dm, di) = (DeviceBuffer::from_slice(&g, &data), DeviceBuffer::from_slice(&g, mean), DeviceBuffer::from_slice(&g, inv));
     let out = DeviceBuffer::<f32>::zeros(&g, rows * dim);
     ops::normalize_obs(&g, rows, dim, dr.ptr(), dm.ptr(), di.ptr(), norm.clip, out.ptr());
     let gpu = out.to_vec();

@@ -107,7 +107,7 @@ impl FrozenPolicy {
         if let Some(n) = &obs_norm {
             hash.update(n.stats.to_bytes());
             hash.update(n.clip.to_le_bytes());
-            hash.update(n.eps.to_le_bytes());
+            hash.update(n.min_std.to_le_bytes());
         }
         let info = PolicyInfo {
             source: std::fs::canonicalize(dir).map_err(|e| e.to_string())?.display().to_string(),
