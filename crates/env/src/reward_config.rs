@@ -58,6 +58,10 @@ pub struct RewardConfig {
     pub air_dribble_height_bonus: f32,
     pub air_dribble_finish_bonus: f32,
     pub air_dribble_glue_penalty: f32,
+    pub team_spacing: RewardSpec,
+    pub team_spacing_clump: f32,
+    pub team_spacing_double_commit: f32,
+    pub team_spacing_coverage: f32,
     pub demo: RewardSpec,
     pub air: RewardSpec,
 }
@@ -83,6 +87,10 @@ impl Default for RewardConfig {
             air_dribble_height_bonus: 0.0,
             air_dribble_finish_bonus: 2.0,
             air_dribble_glue_penalty: 1.0,
+            team_spacing: RewardSpec::weight(0.0),
+            team_spacing_clump: 0.5,
+            team_spacing_double_commit: 1.0,
+            team_spacing_coverage: 1.0,
             demo: RewardSpec::weight(0.0),
             air: RewardSpec::weight(0.0),
         }
@@ -109,6 +117,8 @@ impl RewardConfig {
         add(self.kickoff, Box::new(KickoffReward::new(self.kickoff_penalty)));
         let air_dribble = AirDribbleReward::new(self.air_dribble_roll_bonus, self.air_dribble_height_bonus, self.air_dribble_finish_bonus, self.air_dribble_glue_penalty);
         add(self.air_dribble, Box::new(air_dribble));
+        let team_spacing = TeamSpacingReward { clump_scale: self.team_spacing_clump, double_commit_scale: self.team_spacing_double_commit, coverage_scale: self.team_spacing_coverage };
+        add(self.team_spacing, Box::new(team_spacing));
         add(self.demo, Box::new(DemoReward::default()));
         add(self.air, Box::new(AirReward));
         let combined = CombinedReward::new(Vec::new()).with_team_shaping(self.team_spirit, self.opp_scale);

@@ -1,7 +1,7 @@
 //! Rewards: composable components, combined with weights and team/zero-sum shaping.
 
 use crate::mode::{ModeInfo, opponent};
-use crate::GameState;
+use crate::{CarData, GameState};
 use rlf_common::CompSum;
 use rocketsim::{Team, Vec3A, consts};
 
@@ -589,6 +589,111 @@ impl RewardFn for AirDribbleReward {
         self.prev_tick = tick;
         self.prev_ball_pos = ball.pos;
         self.prev_ball_vel = ball.vel;
+    }
+}
+
+// Team spacing thresholds on a Soccar-sized field (uu, s, uu/s); distances scale with the mode's
+// field length
+const SOCCAR_HALF_LENGTH: f32 = 5120.0;
+/// Teammates closer than this are clumped
+const TS_CLUMP_DIST: f32 = 1500.0;
+/// A car reaching the ball within this time, driving at it, is committing
+const TS_COMMIT_TIME: f32 = 1.0;
+const TS_COMMIT_SPEED: f32 = 300.0;
+/// How far the most goal-side car may be ahead of the ball before coverage is fully lost
+const TS_COVER_DIST: f32 = 1500.0;
+
+/// Team spacing: penalties (≤ 0) for the three ways teammates get in each other's way. Each part
+/// is in [0, 1] before its scale; cars without an alive teammate (1v1, demoed) get 0.
+/// - clump: (1 − d / TS_CLUMP_DIST)² for the nearest alive teammate at distance d
+/// - double commit: driving at the ball (≥ TS_COMMIT_SPEED, arrival t < TS_COMMIT_TIME) while a
+///   teammate also is and arrives sooner: 1 − t / TS_COMMIT_TIME. The first man is never
+///   penalized, so the challenge itself stays free; only the second man is told to back off.
+/// - coverage: no alive teammate is goal-side of the ball (between it and the own goal). With g
+///   how far the most goal-side car is ahead of the ball: min(1, g / TS_COVER_DIST) × threat²,
+///   threat being the ball's position from the opponent back wall (0) to the own (1), so pushing
+///   up on offense costs little and leaving the net open on defense costs a lot. Given to every
+///   alive teammate but the one nearest the ball (the challenger), whose job isn't to be back.
+///
+/// Distances scale with the field length, so the reward means the same in every mode.
+#[derive(Clone, Debug)]
+pub struct TeamSpacingReward {
+    pub clump_scale: f32,
+    pub double_commit_scale: f32,
+    pub coverage_scale: f32,
+}
+
+impl Default for TeamSpacingReward {
+    fn default() -> Self {
+        Self { clump_scale: 0.5, double_commit_scale: 1.0, coverage_scale: 1.0 }
+    }
+}
+
+/// Time for a car to reach the ball at its current speed toward it, if it is committing
+fn commit_time(c: &CarData, ball: Vec3A) -> Option<f32> {
+    let to_ball = ball - c.pos;
+    let dist = to_ball.length();
+    let approach = if dist > 0.0 { c.vel.dot(to_ball) / dist } else { f32::INFINITY };
+    if approach < TS_COMMIT_SPEED {
+        return None;
+    }
+    let t = dist / approach;
+    (t < TS_COMMIT_TIME).then_some(t)
+}
+
+impl RewardFn for TeamSpacingReward {
+    fn name(&self) -> &str {
+        "team_spacing"
+    }
+    fn compute(&mut self, state: &GameState, info: &ModeInfo, out: &mut [f32]) {
+        let scale = info.extent.y / SOCCAR_HALF_LENGTH;
+        let (clump_dist, cover_dist) = (TS_CLUMP_DIST * scale, TS_COVER_DIST * scale);
+        let ball = state.ball.pos;
+        let alive = |c: &CarData| !c.is_demoed;
+
+        // Per team: alive cars, the most goal-side margin, the car nearest the ball
+        let mut alive_count = [0usize; 2];
+        let mut goal_side = [f32::NEG_INFINITY; 2];
+        let mut nearest: [Option<(usize, f32)>; 2] = [None; 2];
+        for (i, c) in state.cars.iter().enumerate().filter(|(_, c)| alive(c)) {
+            let t = c.team as usize;
+            let side = info.own_goal(c.team).y.signum();
+            alive_count[t] += 1;
+            goal_side[t] = goal_side[t].max((c.pos.y - ball.y) * side);
+            let d = c.pos.distance_squared(ball);
+            if nearest[t].is_none_or(|(_, nd)| d < nd) {
+                nearest[t] = Some((i, d));
+            }
+        }
+
+        for (i, (o, c)) in out.iter_mut().zip(&state.cars).enumerate() {
+            let t = c.team as usize;
+            if !alive(c) || alive_count[t] < 2 {
+                continue;
+            }
+            let mates = || state.cars.iter().enumerate().filter(move |&(j, m)| j != i && m.team == c.team && alive(m));
+
+            let nearest_mate = mates().map(|(_, m)| c.pos.distance(m.pos)).fold(f32::INFINITY, f32::min);
+            let clump = if nearest_mate < clump_dist { (1.0 - nearest_mate / clump_dist).powi(2) } else { 0.0 };
+
+            let double_commit = match commit_time(c, ball) {
+                Some(ti) => {
+                    let mate_first = mates().any(|(j, m)| commit_time(m, ball).is_some_and(|tj| tj < ti || (tj == ti && j < i)));
+                    if mate_first { 1.0 - ti / TS_COMMIT_TIME } else { 0.0 }
+                }
+                None => 0.0,
+            };
+
+            let coverage = if goal_side[t] < 0.0 && nearest[t].map(|(j, _)| j) != Some(i) {
+                let side = info.own_goal(c.team).y.signum();
+                let threat = ((ball.y * side / info.extent.y + 1.0) * 0.5).clamp(0.0, 1.0);
+                (-goal_side[t] / cover_dist).min(1.0) * threat * threat
+            } else {
+                0.0
+            };
+
+            *o = -(self.clump_scale * clump + self.double_commit_scale * double_commit + self.coverage_scale * coverage);
+        }
     }
 }
 

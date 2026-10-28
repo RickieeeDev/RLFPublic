@@ -204,6 +204,10 @@ Each component's weight multiplies its raw value. A weight of `0` removes the co
 | `boost_pickup` | `0.0` | Boost gained this step / 100 (spending isn't penalized) |
 | `demo` | `0.0` | +1 per demo inflicted, −1 when demoed |
 | `air` | `0.0` | 1 while airborne |
+| `team_spacing` | `0.0` | Team play penalty (≤ 0), 0 without an alive teammate. Sum of three parts, each in [0, 1] times its scale: **clump** (1 − d/1500)² for the nearest teammate closer than 1500 uu; **double commit** 1 − t for a car driving at the ball (≥ 300 uu/s, arriving in t < 1 s) while a teammate arrives sooner (the first man is never penalized); **coverage** when no teammate is between the ball and the own goal: min(1, g/1500) × threat², g how far the most goal-side car is ahead of the ball and threat the ball's position from the opponent's back wall (0) to the own (1), given to every teammate but the one nearest the ball. Distances scale with the field length per mode. Best with its own shaping `[w, 0.0, 0.0]`: the opponents' spacing isn't the car's doing. |
+| `team_spacing_clump` | `0.5` | (modifier for `team_spacing`) |
+| `team_spacing_double_commit` | `1.0` | (modifier for `team_spacing`) |
+| `team_spacing_coverage` | `1.0` | (modifier for `team_spacing`) |
 | `team_spirit` | `0.0` | Default team spirit: 0 = each car gets its own reward, 1 = team average |
 | `opp_scale` | `1.0` | Default opponent penalty: subtracts this × the opponents' mean reward. `1` makes a reward zero-sum. |
 

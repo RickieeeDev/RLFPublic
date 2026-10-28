@@ -690,3 +690,157 @@ fn other_car_slots_are_nearest_first() {
         }
     }
 }
+
+// ---- Team spacing (hand-built states, no meshes) ----
+
+fn spacing_car(team: Team, x: f32, y: f32, vel: Vec3A) -> CarData {
+    CarData {
+        team,
+        pos: Vec3A::new(x, y, 17.0),
+        vel,
+        ang_vel: Vec3A::ZERO,
+        forward: Vec3A::Y,
+        right: Vec3A::X,
+        up: Vec3A::Z,
+        boost: 33.0,
+        on_ground: true,
+        has_flip_or_jump: true,
+        is_demoed: false,
+        is_supersonic: false,
+        controls: Default::default(),
+        touched_ball: false,
+        demos_inflicted: 0,
+        got_demoed: false,
+        bumps_inflicted: 0,
+        boost_pickups: 0,
+    }
+}
+
+fn spacing_state(mode: GameMode, cars: Vec<CarData>, ball: Vec3A) -> GameState {
+    GameState {
+        mode,
+        tick: 0,
+        cars,
+        ball: BallData { pos: ball, vel: Vec3A::ZERO, ang_vel: Vec3A::ZERO, hs_target_dir: 0.0, ds_charge: 0, ds_target_dir: 0.0 },
+        pads_active: Vec::new(),
+        pad_cooldowns: Vec::new(),
+        tiles: Vec::new(),
+        goal_scored_by: None,
+        last_touch: None,
+    }
+}
+
+fn spacing(reward: rlf_env::reward::TeamSpacingReward, state: &GameState) -> Vec<f32> {
+    let mut r = reward;
+    let mut out = vec![0.0; state.num_cars()];
+    r.compute(state, &ModeInfo::for_mode(state.mode), &mut out);
+    out
+}
+
+fn spacing_parts(clump: f32, double_commit: f32, coverage: f32) -> rlf_env::reward::TeamSpacingReward {
+    rlf_env::reward::TeamSpacingReward { clump_scale: clump, double_commit_scale: double_commit, coverage_scale: coverage }
+}
+
+const BALL: Vec3A = Vec3A::new(0.0, 0.0, 93.0);
+
+/// Orange well spread and goal-side, so only blue's spacing is under test
+fn calm_orange() -> [CarData; 2] {
+    [spacing_car(Team::Orange, -1500.0, 3000.0, Vec3A::ZERO), spacing_car(Team::Orange, 1500.0, 4500.0, Vec3A::ZERO)]
+}
+
+#[test]
+fn team_spacing_is_zero_without_teammates_and_for_good_rotations() {
+    let all = rlf_env::reward::TeamSpacingReward::default();
+    // 1v1: both driving at the ball, nobody goal-side: no teammates, nothing to space
+    let duel = spacing_state(GameMode::Soccar, vec![spacing_car(Team::Blue, 0.0, -400.0, Vec3A::Y * 1500.0), spacing_car(Team::Orange, 0.0, 400.0, Vec3A::Y * -1500.0)], BALL);
+    assert_eq!(spacing(all.clone(), &duel), vec![0.0; 2]);
+    // 2v2: blue first man challenges, second man waits back goal-side
+    let mut cars = vec![spacing_car(Team::Blue, 0.0, -500.0, Vec3A::Y * 1000.0), spacing_car(Team::Blue, 0.0, -3500.0, Vec3A::ZERO)];
+    cars.extend(calm_orange());
+    assert_eq!(spacing(all, &spacing_state(GameMode::Soccar, cars, BALL)), vec![0.0; 4]);
+}
+
+#[test]
+fn team_spacing_penalizes_clumped_teammates_both() {
+    let mut cars = vec![spacing_car(Team::Blue, 0.0, -2000.0, Vec3A::ZERO), spacing_car(Team::Blue, 300.0, -2000.0, Vec3A::ZERO)];
+    cars.extend(calm_orange());
+    let out = spacing(spacing_parts(1.0, 0.0, 0.0), &spacing_state(GameMode::Soccar, cars.clone(), BALL));
+    let want = -(1.0f32 - 300.0 / 1500.0).powi(2);
+    assert!(close(out[0], want) && close(out[1], want) && out[2] == 0.0 && out[3] == 0.0, "{out:?}");
+
+    // A demoed teammate isn't there: no clump, and the demoed car gets nothing
+    cars[1].is_demoed = true;
+    assert_eq!(spacing(spacing_parts(1.0, 1.0, 1.0), &spacing_state(GameMode::Soccar, cars, BALL)), vec![0.0; 4]);
+}
+
+#[test]
+fn team_spacing_penalizes_only_the_second_man_of_a_double_commit() {
+    // Both drive straight at the ball; A arrives first
+    let at_ball = |x: f32, y: f32, speed: f32| {
+        let dir = (BALL - Vec3A::new(x, y, 17.0)).normalize();
+        spacing_car(Team::Blue, x, y, dir * speed)
+    };
+    let mut cars = vec![at_ball(0.0, -500.0, 1000.0), at_ball(-900.0, -900.0, 1500.0)];
+    cars.extend(calm_orange());
+    let t_b = (BALL - cars[1].pos).length() / 1500.0;
+    assert!(t_b < 1.0 && (BALL - cars[0].pos).length() / 1000.0 < t_b);
+    let out = spacing(spacing_parts(0.0, 1.0, 0.0), &spacing_state(GameMode::Soccar, cars.clone(), BALL));
+    assert!(out[0] == 0.0 && close(out[1], -(1.0 - t_b)), "{out:?}");
+
+    // Driving away, or too slowly, or too far to arrive within 1 s, isn't a commit
+    for vel in [cars[1].vel * -1.0, cars[1].vel.normalize() * 250.0] {
+        let mut c = cars.clone();
+        c[1].vel = vel;
+        assert_eq!(spacing(spacing_parts(0.0, 1.0, 0.0), &spacing_state(GameMode::Soccar, c, BALL))[1], 0.0);
+    }
+}
+
+#[test]
+fn team_spacing_coverage_hits_the_support_car_and_grows_with_the_threat() {
+    // Ball in blue's half, both blue cars upfield of it: nobody between ball and goal
+    let ball = Vec3A::new(0.0, -2000.0, 93.0);
+    let mut cars = vec![spacing_car(Team::Blue, 0.0, -1500.0, Vec3A::ZERO), spacing_car(Team::Blue, 2500.0, 0.0, Vec3A::ZERO)];
+    cars.extend(calm_orange());
+    let out = spacing(spacing_parts(0.0, 0.0, 1.0), &spacing_state(GameMode::Soccar, cars.clone(), ball));
+    // Most goal-side car is 500 ahead of the ball; threat = (2000 / 5120 + 1) / 2
+    let threat = (2000.0f32 / 5120.0 + 1.0) / 2.0;
+    let want = -(500.0 / 1500.0) * threat * threat;
+    assert!(out[0] == 0.0 && close(out[1], want) && out[2] == 0.0 && out[3] == 0.0, "challenger free, support penalized: {out:?}");
+
+    // The same shape in the opponent's half costs less
+    let far: Vec<CarData> = cars.iter().map(|c| if c.team == Team::Blue { CarData { pos: c.pos + Vec3A::Y * 4000.0, ..*c } } else { *c }).collect();
+    let far_ball = ball + Vec3A::Y * 4000.0;
+    let out_far = spacing(spacing_parts(0.0, 0.0, 1.0), &spacing_state(GameMode::Soccar, far, far_ball));
+    assert!(out_far[1] < 0.0 && out_far[1] > out[1], "offense {} vs defense {}", out_far[1], out[1]);
+}
+
+#[test]
+fn team_spacing_is_team_symmetric_and_scales_with_the_field() {
+    // Mirroring the field and swapping teams gives each car its mirror's reward
+    let cars = vec![
+        spacing_car(Team::Blue, 300.0, -1700.0, Vec3A::new(200.0, 1200.0, 0.0)),
+        spacing_car(Team::Blue, -500.0, -1200.0, Vec3A::new(-100.0, 900.0, 0.0)),
+        spacing_car(Team::Orange, 1000.0, 1500.0, Vec3A::new(0.0, -1400.0, 0.0)),
+        spacing_car(Team::Orange, 1600.0, 900.0, Vec3A::new(-300.0, -800.0, 0.0)),
+    ];
+    let ball = Vec3A::new(400.0, -2100.0, 93.0);
+    let mirrored: Vec<CarData> = cars
+        .iter()
+        .map(|c| CarData { team: if c.team == Team::Blue { Team::Orange } else { Team::Blue }, pos: mirror(c.pos), vel: mirror(c.vel), ..*c })
+        .collect();
+    let all = rlf_env::reward::TeamSpacingReward::default();
+    let a = spacing(all.clone(), &spacing_state(GameMode::Soccar, cars.clone(), ball));
+    let b = spacing(all.clone(), &spacing_state(GameMode::Soccar, mirrored, mirror(ball)));
+    assert!(a.iter().any(|&v| v < 0.0), "the test state should exercise the reward: {a:?}");
+    for (x, y) in a.iter().zip(&b) {
+        assert!(close(*x, *y), "{a:?} vs {b:?}");
+    }
+
+    // 1200 apart is (slightly) clumped on a Soccar field, not on the smaller Hoops one
+    let pair = |mode| {
+        let cars = vec![spacing_car(Team::Blue, 0.0, -1000.0, Vec3A::ZERO), spacing_car(Team::Blue, 1200.0, -1000.0, Vec3A::ZERO), spacing_car(Team::Orange, 0.0, 2000.0, Vec3A::ZERO)];
+        spacing(spacing_parts(1.0, 0.0, 0.0), &spacing_state(mode, cars, BALL))[0]
+    };
+    assert!(close(pair(GameMode::Soccar), -(1.0f32 - 1200.0 / 1500.0).powi(2)));
+    assert_eq!(pair(GameMode::Hoops), 0.0);
+}
