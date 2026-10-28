@@ -42,6 +42,9 @@ struct Config {
     /// Dashboard redraws per second (each one costs the terminal some CPU)
     #[serde(default = "default_tui_fps")]
     tui_fps: f32,
+    /// Plain output (no dashboard): iterations per report
+    #[serde(default = "default_report_every")]
+    report_every: u64,
     arenas: Vec<ArenaGroup>,
     #[serde(default)]
     episodes: Episodes,
@@ -55,6 +58,10 @@ struct Config {
 
 fn default_tui_fps() -> f32 {
     2.0
+}
+
+fn default_report_every() -> u64 {
+    10
 }
 
 fn random_seed_marker() -> i64 {
@@ -212,75 +219,123 @@ fn speeds(s: &IterStats) -> (f32, f32, f32) {
     (per(s.collect_secs), per(s.train_secs), per(s.iter_secs))
 }
 
-/// Iterations between table headers
-const HEADER_EVERY: u64 = 20;
-/// Iterations per summary line
-const SUMMARY_EVERY: u64 = 10;
+/// Report layout: label column, then fixed-width cells
+const LABEL_W: usize = 11;
+const CELL_W: usize = 23;
+const REWARD_CELL_W: usize = 26;
+const REWARDS_PER_ROW: usize = 3;
+const REPORT_W: usize = 3 + LABEL_W + 4 * CELL_W;
 
-fn table_header() -> String {
-    let cols = format!(
-        "{:>6}  {:>7}  {:>6}  {:>7}  {:>6}  {:>7}  {:>7}  {:>6}  {:>5}  {:>6}  {:>5}",
-        "iter", "steps", "sps", "ep len", "goals", "blue", "entropy", "kl", "clip", "v loss", "expl"
-    );
-    format!("\n{cols}\n{}", "-".repeat(cols.len()))
+/// Notes the report already counts (LR changes, KL stops), so plain output doesn't print them
+fn is_routine_note(note: &str) -> bool {
+    note.starts_with("policy LR ") || note.starts_with("PPO stop with KL ")
 }
 
-/// One aligned row per iteration
-fn table_row(s: &IterStats, tick_skip: u32, saved: bool) -> String {
-    let (_, _, overall) = speeds(s);
-    let length = s.mean_episode_length.map_or("-".into(), |l| format!("{:.1}s", l * tick_skip as f32 / 120.0));
-    let goals = if s.episodes == 0 { "-".to_string() } else { format!("{}-{}", s.goals_blue, s.goals_orange) };
-    let blue = s.mean_blue_return.map_or("-".into(), |r| format!("{r:+.2}"));
-    format!(
-        "{:>6}  {:>7}  {:>6}  {:>7}  {:>6}  {:>7}  {:>7.3}  {:>6.4}  {:>4.1}%  {:>6.3}  {:>5.2}{}",
-        s.iteration,
-        si(s.total_steps as f32),
-        si(overall),
-        length,
-        goals,
-        blue,
-        s.policy.entropy,
-        s.policy.approx_kl,
-        s.policy.clip_frac * 100.0,
-        s.value_loss,
-        s.explained_variance,
-        if saved { "  saved" } else { "" }
-    )
+/// One report line: label, then cells padded to `width` (the last one unpadded)
+fn report_row(label: &str, cells: &[String], width: usize) -> String {
+    let mut out = format!("   {label:<LABEL_W$}");
+    for (i, c) in cells.iter().enumerate() {
+        if i + 1 == cells.len() {
+            out += c;
+        } else {
+            out += &format!("{c:<width$}");
+        }
+    }
+    out.trim_end().to_string()
 }
 
-/// Averages over the last iterations: speeds, what limits them, elapsed time, reward parts
-fn summary(window: &[IterStats], elapsed: f32, total_steps: u64) -> String {
-    let steps: f32 = window.iter().map(|s| s.steps as f32).sum();
+/// The report over the last iterations: progress, speeds, games, learning, optimizer, rewards.
+/// Means are over the iterations; episode length and blue return are weighted by episodes.
+fn report(window: &[IterStats], tick_skip: u32, saved: Option<u64>, elapsed: f32, total_steps: u64) -> String {
+    let (first, last) = (window[0].iteration, window[window.len() - 1].iteration);
+    let n = window.len() as f32;
     let sum = |f: fn(&IterStats) -> f32| window.iter().map(f).sum::<f32>();
+    let mean = |f: fn(&IterStats) -> f32| sum(f) / n;
+    let fmax = |f: fn(&IterStats) -> f32| window.iter().map(f).fold(f32::NEG_INFINITY, f32::max);
+    let fmin = |f: fn(&IterStats) -> f32| window.iter().map(f).fold(f32::INFINITY, f32::min);
+
+    let steps = sum(|s| s.steps as f32);
     let (iter_t, collect_t, train_t) = (sum(|s| s.iter_secs), sum(|s| s.collect_secs), sum(|s| s.train_secs));
     let overall = steps / iter_t;
-    let limit = if collect_t >= train_t { "collection" } else { "training" };
+    let limit = if collect_t >= train_t { "collection-bound" } else { "training-bound" };
     let to_next_b = ((total_steps / 1_000_000_000 + 1) * 1_000_000_000 - total_steps) as f32 / overall;
-    let mut out = format!(
-        "  >> {} sps (collect {}, train {}, {limit}-bound) | {} elapsed | next 1B steps in {}",
-        si(overall),
-        si(steps / collect_t),
-        si(steps / train_t),
-        hms(elapsed),
-        hms(to_next_b)
-    );
+
+    let weighted = |f: fn(&IterStats) -> Option<f32>| {
+        let w: f32 = window.iter().filter_map(|s| f(s).map(|v| v * s.episodes as f32)).sum();
+        let e: usize = window.iter().filter(|s| f(s).is_some()).map(|s| s.episodes).sum();
+        (e > 0).then(|| w / e as f32)
+    };
+    let ep_len = weighted(|s| s.mean_episode_length).map_or("-".into(), |l| format!("{:.1}s", l * tick_skip as f32 / 120.0));
+    let blue = weighted(|s| s.mean_blue_return).map_or("-".into(), |r| format!("{r:+.1}"));
+    let blues: Vec<f32> = window.iter().filter_map(|s| s.mean_blue_return).collect();
+    let blue_range = if blues.is_empty() {
+        "-".to_string()
+    } else {
+        let (lo, hi) = blues.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &b| (lo.min(b), hi.max(b)));
+        format!("{lo:+.0} … {hi:+.0}")
+    };
+    let goals_blue: usize = window.iter().map(|s| s.goals_blue).sum();
+    let goals_orange: usize = window.iter().map(|s| s.goals_orange).sum();
+    let episodes: usize = window.iter().map(|s| s.episodes).sum();
+
     let policy_updates: usize = window.iter().map(|s| s.policy_minibatches_run).sum();
     let value_updates: usize = window.iter().map(|s| s.value_minibatches_run).sum();
     let kl_stops = window.iter().filter(|s| s.kl_stopped).count();
-    out += &format!("\n  >> optimizer updates: actor {policy_updates}, critic {value_updates}; KL stops {kl_stops}/{}", window.len());
+    let lr_changes = window.windows(2).filter(|w| w[0].policy_lr != w[1].policy_lr).count();
+    let (lr_lo, lr_hi) = (fmin(|s| s.policy_lr), fmax(|s| s.policy_lr));
+    let lr = if lr_lo == lr_hi { format!("lr {lr_lo:.2e}") } else { format!("lr {lr_lo:.2e} … {lr_hi:.2e}") };
+
+    let title = format!("━━ iterations {first} – {last} ");
+    let game = if episodes == 0 {
+        report_row("game", &["no finished episodes".into()], CELL_W)
+    } else {
+        report_row("game", &[format!("episode {ep_len}"), format!("goals {goals_blue} – {goals_orange}"), format!("blue {blue}"), format!("range {blue_range}")], CELL_W)
+    };
+    let mut lines = vec![
+        String::new(),
+        format!("{title}{}", "━".repeat(REPORT_W.saturating_sub(title.chars().count()))),
+        String::new(),
+        report_row(
+            "progress",
+            &[format!("{} steps", si(total_steps as f32)), format!("elapsed {}", hms(elapsed)), format!("next 1B in {}", hms(to_next_b)), saved.map_or(String::new(), |i| format!("saved at {i}"))],
+            CELL_W,
+        ),
+        report_row("speed", &[format!("{} sps", si(overall)), format!("collect {}", si(steps / collect_t)), format!("train {}", si(steps / train_t)), limit.into()], CELL_W),
+        String::new(),
+        game,
+        report_row(
+            "learn",
+            &[
+                format!("entropy {:.3}", mean(|s| s.policy.entropy)),
+                format!("kl {:.4}", mean(|s| s.policy.approx_kl)),
+                format!("kl max {:.4}", fmax(|s| s.policy.approx_kl)),
+                format!("clip {:.1}%", mean(|s| s.policy.clip_frac) * 100.0),
+            ],
+            CELL_W,
+        ),
+        report_row("value", &[format!("loss {:.3}", mean(|s| s.value_loss)), format!("explained {:.2}", mean(|s| s.explained_variance))], CELL_W),
+        report_row(
+            "optimizer",
+            &[format!("updates {policy_updates} / {value_updates}"), format!("KL stops {kl_stops} / {}", window.len()), format!("lr changes {lr_changes}"), lr],
+            CELL_W,
+        ),
+    ];
     if let Some(last) = window.last().filter(|s| !s.reward_components.is_empty()) {
-        let parts: Vec<String> = last.reward_components.iter().map(|(n, v)| format!("{n} {v:+.4}")).collect();
-        out += &format!("\n  >> rewards per step: {}", parts.join("  "));
+        lines.push(String::new());
+        let cells: Vec<String> = last.reward_components.iter().map(|(name, v)| format!("{name:<13} {v:+.4}")).collect();
+        for (i, row) in cells.chunks(REWARDS_PER_ROW).enumerate() {
+            lines.push(report_row(if i == 0 { "rewards" } else { "" }, row, REWARD_CELL_W));
+        }
     }
-    out
+    lines.join("\n")
 }
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| fail("usage: train <config.toml>"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-    if cfg.tick_skip == 0 || cfg.checkpoint_every == 0 || cfg.max_iterations == Some(0) {
-        fail("tick_skip, checkpoint_every and max_iterations must be positive");
+    if cfg.tick_skip == 0 || cfg.checkpoint_every == 0 || cfg.report_every == 0 || cfg.max_iterations == Some(0) {
+        fail("tick_skip, checkpoint_every, report_every and max_iterations must be positive");
     }
     if ![cfg.episodes.timeout_seconds, cfg.episodes.no_touch_seconds].iter().all(|s| s.is_finite() && *s > 0.0) {
         fail("episode timeouts must be positive and finite");
@@ -470,16 +525,16 @@ fn main() {
             println!("  {l}");
         }
         println!("  output    {} (create a file named STOP there to save and exit)", ckpt.display());
-        println!("  columns   ep len = mean episode length (game time), goals = blue-orange, blue = blue team mean return,");
-        println!("            kl / clip = policy change per update, v loss / expl = value loss and explained variance");
+        println!("  report    every {} iterations, means over them: goals = blue – orange, blue = blue team mean return,", cfg.report_every);
+        println!("            updates = actor / critic minibatches, rewards = mean raw value per step");
         if trainer.cfg.overlap {
-            println!("            speeds = work done this iteration; games, rewards and losses = the rollout trained on (collected the iteration before)");
+            println!("            speeds = work done in the iterations; games, rewards and learning = the rollouts trained on (collected one iteration earlier)");
         }
     }
 
     let started = std::time::Instant::now();
     let mut window: Vec<IterStats> = Vec::new();
-    let mut rows = 0u64;
+    let mut window_saved: Option<u64> = None;
     let mut iterations_run = 0u64;
     loop {
         let s = trainer.iterate();
@@ -505,6 +560,7 @@ fn main() {
         for note in &s.notes {
             match &ui {
                 Some(ui) => ui.log(note.clone()),
+                None if is_routine_note(note) => {}
                 None => println!("  note: {note}"),
             }
         }
@@ -513,15 +569,14 @@ fn main() {
                 let _ = ui.tx.send(tui::Msg::Iter(Box::new(s), saved));
             }
             None => {
-                if rows % HEADER_EVERY == 0 {
-                    println!("{}", table_header());
+                if saved {
+                    window_saved = Some(s.iteration);
                 }
-                println!("{}", table_row(&s, cfg.tick_skip, saved));
-                rows += 1;
                 window.push(s);
-                if window.len() as u64 >= SUMMARY_EVERY {
-                    println!("{}", summary(&window, started.elapsed().as_secs_f32(), trainer.total_steps));
+                if window.len() as u64 >= cfg.report_every || stopping {
+                    println!("{}", report(&window, cfg.tick_skip, window_saved, started.elapsed().as_secs_f32(), trainer.total_steps));
                     window.clear();
+                    window_saved = None;
                 }
             }
         }

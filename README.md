@@ -148,6 +148,7 @@ Unknown keys are an error, so typos don't fail silently. Every section except `[
 | `threads` | `0` | Rayon worker threads (`0` = all cores) |
 | `tui` | `true` | Full-screen live dashboard. Falls back to plain lines when stdout is not a terminal. |
 | `tui_fps` | `2` | Dashboard redraws per second. Lower leaves more CPU for the simulation. |
+| `report_every` | `10` | Plain output (`tui = false`): iterations per report |
 
 #### `[[arenas]]` (repeatable)
 
@@ -308,7 +309,7 @@ optimizer knowledge.
 
 ### Reading the metrics
 
-The dashboard and the plain-text table show these columns:
+The dashboard shows a row per iteration with these columns. The plain-text output (`tui = false`) prints a report every `report_every` iterations (default 10) instead, with the same quantities averaged over those iterations (episode length and blue return weighted by episodes, goals summed), plus the slowest-part speed breakdown, optimizer updates, KL stops, learning-rate changes and the mean raw value of each reward component per step. Routine notes (learning-rate changes, KL stops) are counted in the report rather than printed.
 
 | Column | Meaning |
 |---|---|
@@ -321,8 +322,6 @@ The dashboard and the plain-text table show these columns:
 | `clip` | Fraction of samples whose ratio left [1 − ε, 1 + ε] |
 | `v loss` | Value loss, ½·mean((V − target)²) |
 | `expl` | Explained variance of the value net on the rollout (1 = perfect) |
-
-Every 10 iterations a summary line shows collection speed vs training speed and which one is the bottleneck, plus the mean raw value of each reward component per step.
 
 With `overlap` on, the speeds and timings describe the work done *during* the iteration. Everything else (episodes, goals, returns, reward components, losses, explained variance) describes the rollout trained on, which was collected one iteration earlier.
 

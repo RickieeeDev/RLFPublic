@@ -9,6 +9,7 @@ resume = true             # continue from checkpoint_dir if it has a checkpoint
 tick_skip = 6            # physics ticks (120 Hz) per decision
 tui = false                # live dashboard (q = save & quit, s = save now); false = plain lines
 tui_fps = 2               # dashboard redraws per second (lower = more CPU left for the sim)
+report_every = 10         # plain output: iterations per report
 
 # Any mix of modes and team sizes (blue/orange 0-3). Modes: soccar, hoops, heatseeker, snowday, dropshot
 [[arenas]]
@@ -45,7 +46,7 @@ speed = 0.0
 save_boost = 0.0
 boost_pickup = 50.0
 demo = 0.0
-air = 0.75
+air = 0.45
 kickoff = [1.0, 0.5, 0.0]
 kickoff_penalty = 1.0
 air_dribble = 5.0
