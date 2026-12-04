@@ -20,11 +20,11 @@ jobs:
       # The app runs on other people's CPUs: no target-cpu=native (.cargo/config.toml) here
       RUSTFLAGS: -C target-cpu=x86-64-v2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
