@@ -4,11 +4,15 @@
 #   git tag v0.2.0 -m "What changed" && git push origin v0.2.0
 #
 # Needs the repository secret TAURI_SIGNING_PRIVATE_KEY (the updater's private key).
+#
+# Pushes to main build too, without publishing: GitHub only lets a tag's run reuse caches made on
+# its own tag or on the default branch, so these keep the compiled dependencies warm for releases.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: write
@@ -35,6 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Version and notes from the tag
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
@@ -58,6 +63,7 @@ jobs:
           npm run installer
 
       - name: Update info (latest.json)
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $dir = "target/release/bundle/nsis"
@@ -74,6 +80,7 @@ jobs:
           Get-Content "$dir/latest.json"
 
       - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
