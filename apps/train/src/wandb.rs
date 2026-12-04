@@ -223,7 +223,7 @@ fn new_run_id() -> String {
 
 /// Metric name -> value for one iteration, grouped into wandb sections. Values that don't exist
 /// this iteration (no finished episodes) or aren't finite are left out.
-fn metrics(s: &IterStats, tick_skip: u32) -> Map<String, Value> {
+pub(crate) fn metrics(s: &IterStats, tick_skip: u32) -> Map<String, Value> {
     let mut m = Map::new();
     let mut put = |k: &str, v: f32| {
         if v.is_finite() {

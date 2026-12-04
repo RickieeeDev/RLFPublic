@@ -26,3 +26,8 @@
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# GUI: front-end dependencies and build output, Tauri-generated schemas
+/apps/gui/ui/node_modules/
+/apps/gui/ui/dist/
+/apps/gui/gen/

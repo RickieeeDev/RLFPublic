@@ -1,0 +1,83 @@
+# Builds the Windows installer of the desktop app and publishes it as a GitHub release, with the
+# signed update info the installed apps check for. Start one by pushing a version tag:
+#
+#   git tag v0.2.0 -m "What changed" && git push origin v0.2.0
+#
+# Needs the repository secret TAURI_SIGNING_PRIVATE_KEY (the updater's private key).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # The app runs on other people's CPUs: no target-cpu=native (.cargo/config.toml) here
+      RUSTFLAGS: -C target-cpu=x86-64-v2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/gui/ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version and notes from the tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart("v")
+          $conf = Get-Content apps/gui/tauri.conf.json -Raw | ConvertFrom-Json
+          $conf.version = $version
+          $conf | ConvertTo-Json -Depth 32 | Set-Content apps/gui/tauri.conf.json
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          if (-not $notes) { $notes = "rlf $version" }
+          Set-Content -Path notes.md -Value $notes
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Build the installer
+        working-directory: apps/gui/ui
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          npm ci
+          npm run installer
+
+      - name: Update info (latest.json)
+        shell: pwsh
+        run: |
+          $dir = "target/release/bundle/nsis"
+          $exe = Get-ChildItem $dir -Filter "*-setup.exe" | Select-Object -First 1
+          $sig = (Get-Content "$($exe.FullName).sig" -Raw).Trim()
+          $url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$($exe.Name)"
+          $info = [ordered]@{
+            version   = $env:VERSION
+            notes     = (Get-Content notes.md -Raw).Trim()
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = @{ "windows-x86_64" = @{ signature = $sig; url = $url } }
+          }
+          $info | ConvertTo-Json -Depth 8 | Set-Content "$dir/latest.json"
+          Get-Content "$dir/latest.json"
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "target/release/bundle/nsis"
+          $files = @((Get-ChildItem $dir -Filter "*-setup.exe").FullName, (Get-ChildItem $dir -Filter "*-setup.exe.sig").FullName, "$dir/latest.json")
+          gh release create "${{ github.ref_name }}" @files --title "rlf $env:VERSION" --notes-file notes.md

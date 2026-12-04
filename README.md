@@ -18,6 +18,7 @@ A from-scratch reinforcement learning framework in Rust for training Rocket Leag
   - [Configuration reference](#configuration-reference)
   - [Output, checkpoints and stopping](#output-checkpoints-and-stopping)
   - [Reading the metrics](#reading-the-metrics)
+- [The desktop app: `gui`](#the-desktop-app-gui)
 - [Watching a policy: `play`](#watching-a-policy-play)
 - [Benchmarks: `bench`](#benchmarks-bench)
 - [How it works](#how-it-works)
@@ -81,6 +82,8 @@ cargo run --release -p play -- checkpoints/soccar_1v1
 
 Press `q` in the training dashboard to save and exit. The next run with `resume = true` continues from the checkpoint.
 
+Or do all of this from the desktop app, which also checks your setup on first start: see [The desktop app](#the-desktop-app-gui).
+
 ---
 
 ## Workspace layout
@@ -100,7 +103,10 @@ rlf/
 └── apps/
     ├── train/            training binary with a terminal dashboard
     ├── play/             watch or play against a checkpoint in rocketsim-viewer
-    └── bench/            throughput benchmarks
+    ├── eval/             frozen-policy evaluation between checkpoints
+    ├── bench/            throughput benchmarks
+    ├── bot/              plays a checkpoint in Rocket League through RLBot
+    └── gui/              desktop app (Tauri): configs, runs, play, eval, bench, builds
 ```
 
 Dependency graph:
@@ -295,6 +301,9 @@ Everything is written to `checkpoint_dir`:
 | &nbsp;&nbsp;`state.bin` | Iteration, total steps, observation-normalization and reward-scaling statistics |
 | &nbsp;&nbsp;`rng.bin` | Random-stream states (sampling, shuffling), so a resumed run continues them |
 | `latest` | Name of the newest complete snapshot |
+| `metrics.jsonl` | The run's history, one JSON line per iteration (the same metrics as wandb) plus a `start` line per invocation, notes and a `stop` line on a clean exit. Appended to on resume. The desktop app charts runs from it. |
+| `train.log` | Console output, for runs started from the desktop app |
+| `evals/` | Evaluation reports written by the desktop app's Evaluate page |
 | `wandb_run_id`, `wandb_bridge.*`, `wandb/` | Weights & Biases run id, bridge script and its log, local wandb files |
 
 A save writes a whole new snapshot folder first and only then switches `latest` to it (written to a temporary name and renamed), so a crash mid-save leaves the previous snapshot in use. Older checkpoints with the files directly in `checkpoint_dir` still load.
@@ -310,6 +319,8 @@ optimizer knowledge.
 **Stopping cleanly** (each option finishes the current iteration, saves and exits):
 - Press `q`, `Esc` or `Ctrl+C` in the dashboard (`s` saves without stopping), or
 - create a file named `STOP` in the checkpoint folder. This works without the dashboard too.
+
+A file named `SAVE` in the checkpoint folder saves after the current iteration and keeps training (it is removed once acted on).
 
 ### Reading the metrics
 
@@ -354,6 +365,54 @@ A high SPS during a KL-stopped iteration is not evidence of faster learning.
 Separate mode counts optimizer submissions; shared mode counts accepted joint updates for both
 heads. Both shared gradient-norm metrics describe the same joint norm, not two independent norms.
 Epoch-level checks do not roll back earlier updates.
+
+---
+
+## The desktop app: `gui`
+
+A desktop app for everything above: edit configs, start, watch and stop training, compare runs, and run play, eval and bench without a terminal. It is a [Tauri](https://tauri.app) app: the back end is a crate in this workspace (`apps/gui`), the front end (Svelte, in `apps/gui/ui`) needs Node.js to build.
+
+**Installer (Windows).** One setup `.exe` for another machine (or your own):
+
+```sh
+cd apps/gui/ui && npm install && npm run installer
+# -> target/release/bundle/nsis/rlf_0.1.0_x64-setup.exe
+```
+
+Running it installs the app for the current user (no administrator rights), with a Start menu entry and, on its last page, a desktop shortcut. The rlf files (crates, apps, configs) are packed inside the app; on first start it puts them in `%APPDATA%\rlf`, where they are built, trained and edited. A newer app updates them on request (Settings or setup) and keeps every file you changed. The setup check can install Rust, the C++ Build Tools and the CUDA toolkit (via rustup and winget) and import collision meshes from a folder.
+
+**Updates.** The app checks GitHub for a newer release when it starts and every few hours, and offers it in a popup (Settings > Check for updates does it on demand). Updating downloads the new installer, checks its signature, installs it and restarts; the new version then brings the rlf files in `%APPDATA%\rlf` up to date, keeping files you edited.
+
+To publish a release, push a version tag. The `Release` workflow (`.github/workflows/release.yml`) builds the installer on Windows, signs it and publishes it with the update info (`latest.json`):
+
+```sh
+git tag v0.2.0 -m "What changed (shown in the update popup)"
+git push origin v0.2.0
+```
+
+This needs, once: the repository to be public (installed apps download releases without logging in), and the updater's private key as the secret `TAURI_SIGNING_PRIVATE_KEY` (`gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/rlf-updater.key`). Its public half is in `apps/gui/tauri.conf.json`. Keep a backup of the private key: without it, installed apps accept no further updates.
+
+**From this checkout**, the app uses the checkout itself instead:
+
+```sh
+cd apps/gui/ui && npm install && npm run build   # once, and after changing the front end
+cargo run --release -p gui
+```
+
+On first start a setup check walks through what training needs on the machine and fixes what it can: the rlf folder, Rust, the MSVC host compiler, the CUDA toolkit, the GPU (and the `RLF_CUDA_ARCH` that matches it), collision meshes, the RocketSim viewer, wandb (optional) and the built apps. Settings > Run setup again repeats it.
+
+| Page | What it does |
+|---|---|
+| Runs | Every checkpoint folder, live or finished, whether started from the app or a terminal. Per run: a summary, charts of the game, learning, rewards and speed (x axis in steps, iterations or training time, with smoothing), the console, snapshots, evaluations, the config it ran with, and its notes. Save now, save and stop, force quit, resume. |
+| Compare | Up to 8 runs on shared axes |
+| Configs | A form for every config key with its default and meaning, checks for what `train` would reject (unknown keys, shared-trunk constraints, team sizes) and likely mistakes (minibatch larger than the rollout, two configs sharing a checkpoint folder), derived numbers (agents, samples and gradient steps per iteration), and a raw TOML view. Saving keeps comments and layout. |
+| Play, Evaluate, Benchmarks | Forms for `play`, `eval` and `bench`, with their output. Eval reports go to the candidate's `evals/` folder and are listed per run. |
+| Code | An editor for the rlf files: file tree, tabs, syntax highlighting (Rust, TOML, CUDA, Python), find and replace, search across files, new / rename / delete. Build from there; compiler errors in any output are links to the line. |
+| Build | `cargo build --release` of the apps, showing which are missing or older than the source |
+
+Training started from the app runs as its own process with its output in `train.log`, so it keeps going when the app closes; the app finds it again from the checkpoint folder. Charts come from `metrics.jsonl`, so runs started from a terminal show up too. Play, eval, bench and builds end with the app.
+
+Front-end work with hot reload: run `npm run dev` in `apps/gui/ui`, then `cargo run -p gui --no-default-features` (the window then loads the dev server instead of the built files).
 
 ---
 

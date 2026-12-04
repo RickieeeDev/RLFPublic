@@ -3,8 +3,10 @@
 //!   train <config.toml>
 //!
 //! Saves a checkpoint every `checkpoint_every` iterations (and on exit via a STOP file in the
-//! checkpoint folder). Metrics go to Weights & Biases when `[wandb]` is enabled.
+//! checkpoint folder; a SAVE file there saves without stopping). Metrics go to `metrics.jsonl` in
+//! the checkpoint folder, and to Weights & Biases when `[wandb]` is enabled.
 
+mod history;
 mod tui;
 mod wandb;
 
@@ -446,11 +448,26 @@ fn main() {
         startup.push(format!("note: could not copy the config into {}: {e}", ckpt.display()));
     }
     let stop = ckpt.join("STOP");
+    let save_request = ckpt.join("SAVE");
+    // Left over from a run that ended before it could act on them
+    let _ = std::fs::remove_file(&save_request);
     let steps_per_iter = trainer.cfg.steps_per_iter * n_agents;
     startup.push(format!("seed {seed} ({seed_kind}; put `seed = {seed}` in the config to repeat this run)"));
     if trainer.learner.is_shared() {
         startup.push(format!("shared actor/critic trunk: one Adam, joint gradient clipping, value coefficient {}", p.shared_value_coef));
     }
+
+    let arena_groups: Vec<String> = cfg.arenas.iter().map(|g| format!("{}x {} {}v{}", g.count, g.mode, g.blue, g.orange)).collect();
+    let (mut history, note) = history::History::open(&ckpt);
+    startup.extend(note);
+    let note = history.start(serde_json::json!({
+        "config": path, "gpu": gpu.name, "arenas": arena_groups.join(" + "), "num_arenas": n_envs, "agents": n_agents,
+        "obs_dim": obs_dim, "actions": n_actions, "policy_dims": trainer.learner.policy_dims(), "value_dims": trainer.learner.value_dims(),
+        "shared_network": trainer.learner.is_shared(), "steps_per_iter": steps_per_iter, "epochs": trainer.cfg.epochs,
+        "overlap": trainer.cfg.overlap, "seed": seed, "seed_kind": seed_kind, "tick_skip": cfg.tick_skip,
+        "resumed": resumed, "iteration": trainer.iteration, "total_steps": trainer.total_steps,
+    }));
+    startup.extend(note);
 
     let mut wb = None;
     if cfg.wandb.enabled {
@@ -479,14 +496,10 @@ fn main() {
     let use_tui = cfg.tui && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let controls = Arc::new(tui::Controls::default());
     let ui = if use_tui {
-        let mut groups: Vec<String> = Vec::new();
-        for g in &cfg.arenas {
-            groups.push(format!("{}x {} {}v{}", g.count, g.mode, g.blue, g.orange));
-        }
         let info = tui::RunInfo {
             config: path.clone(),
             gpu: gpu.name.clone(),
-            arenas: groups.join(" + "),
+            arenas: arena_groups.join(" + "),
             agents: n_agents,
             policy: format!("{:?}", trainer.learner.policy_dims()),
             value: format!("{:?}", trainer.learner.value_dims()),
@@ -546,7 +559,7 @@ fn main() {
             }
         }
         let stopping = stop.exists() || controls.stop.load(std::sync::atomic::Ordering::Relaxed) || cfg.max_iterations.is_some_and(|n| iterations_run >= n);
-        let save_now = controls.save_now.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let save_now = controls.save_now.swap(false, std::sync::atomic::Ordering::Relaxed) || std::fs::remove_file(&save_request).is_ok();
         let mut saved = false;
         if s.iteration % cfg.checkpoint_every == 0 || stopping || save_now {
             match trainer.save(&ckpt) {
@@ -557,7 +570,13 @@ fn main() {
                 },
             }
         }
+        // The iteration's notes, plus one if the history could not be written
+        let mut notes = s.notes.clone();
+        notes.extend(history.iter(&s, cfg.tick_skip, saved));
         for note in &s.notes {
+            notes.extend(history.note(note));
+        }
+        for note in &notes {
             match &ui {
                 Some(ui) => ui.log(note.clone()),
                 None if is_routine_note(note) => {}
@@ -582,6 +601,9 @@ fn main() {
         }
         if stopping {
             let _ = std::fs::remove_file(&stop);
+            if saved {
+                let _ = history.stop(trainer.iteration, trainer.total_steps);
+            }
             if let Some(ui) = ui {
                 ui.finish();
             }

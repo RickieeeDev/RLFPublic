@@ -1,0 +1,67 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "rlf",
+  "version": "0.1.0",
+  "identifier": "dev.rlf.gui",
+  "build": {
+    "frontendDist": "ui/dist",
+    "devUrl": "http://localhost:5174",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "ui"
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "ui"
+    }
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "rlf",
+        "width": 1440,
+        "height": 920,
+        "minWidth": 1000,
+        "minHeight": 640,
+        "theme": null
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "rlf",
+    "shortDescription": "Train Rocket League bots with rlf",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEyMEQ0NzJGMkRGMUI2MjYKUldRbXR2RXRMMGNOb3NXcW5NY1pISmNkTWQwVlptUUZaV0NpU2NsbUMrcmxkbDh2VzhYNFpqb0MK",
+      "endpoints": [
+        "https://github.com/RickieeeDev/RLFPublic/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

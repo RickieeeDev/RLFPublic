@@ -1,0 +1,207 @@
+/* rlf control room. Night-match palette: slate field, the two team colors reserved for what
+   belongs to a team (goals, returns, sides), and quiet ink for everything else. */
+
+:root {
+  color-scheme: dark;
+  --bg: #121821;
+  --surface: #171f2a;
+  --raised: #1e2834;
+  --sunken: #0f141c;
+  --line: #2a3543;
+  --line-strong: #3a4757;
+  --ink: #e3e8ef;
+  --ink-2: #b4bfcc;
+  --muted: #8592a3;
+  --faint: #5d6a7b;
+
+  --blue: #4a8fff;
+  --blue-soft: rgba(74, 143, 255, 0.14);
+  --orange: #ff9a33;
+  --orange-soft: rgba(255, 154, 51, 0.14);
+  --turf: #56b87c;
+  --turf-soft: rgba(86, 184, 124, 0.14);
+  --amber: #e2b340;
+  --amber-soft: rgba(226, 179, 64, 0.14);
+  --red: #ef6461;
+  --red-soft: rgba(239, 100, 97, 0.14);
+
+  --button: #e3e8ef;
+  --button-ink: #121821;
+  --focus: #8fb8ff;
+
+  /* Code editor */
+  --syn-keyword: #c79bf2;
+  --syn-type: #6fc3df;
+  --syn-function: #8ab4ff;
+  --syn-string: #9fd17a;
+  --syn-number: #f0a868;
+  --syn-comment: #6b788a;
+  --syn-property: #e4c07a;
+  --syn-meta: #d98a9e;
+  --syn-selection: rgba(143, 184, 255, 0.24);
+  --syn-active-line: rgba(255, 255, 255, 0.035);
+  --syn-match: rgba(143, 184, 255, 0.14);
+
+  --font: "Barlow", system-ui, sans-serif;
+  --display: "Barlow Semi Condensed", "Barlow", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --r-s: 4px;
+  --r-m: 7px;
+  --rail: 212px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eef1f5;
+  --surface: #ffffff;
+  --raised: #f5f7fa;
+  --sunken: #e6eaf0;
+  --line: #d8dee6;
+  --line-strong: #c3ccd7;
+  --ink: #18212d;
+  --ink-2: #3a4655;
+  --muted: #5e6b7c;
+  --faint: #8a96a6;
+  --blue: #1f6fe5;
+  --blue-soft: rgba(31, 111, 229, 0.1);
+  --orange: #db7300;
+  --orange-soft: rgba(219, 115, 0, 0.1);
+  --turf: #23894d;
+  --turf-soft: rgba(35, 137, 77, 0.1);
+  --amber: #a77800;
+  --amber-soft: rgba(167, 120, 0, 0.12);
+  --red: #c93c3a;
+  --red-soft: rgba(201, 60, 58, 0.1);
+  --button: #18212d;
+  --button-ink: #ffffff;
+  --focus: #1f6fe5;
+  --syn-keyword: #7a3fb8;
+  --syn-type: #0f7a8a;
+  --syn-function: #2457b8;
+  --syn-string: #3c7a1e;
+  --syn-number: #a5520a;
+  --syn-comment: #7f8a99;
+  --syn-property: #8a6100;
+  --syn-meta: #a33a5a;
+  --syn-selection: rgba(31, 111, 229, 0.2);
+  --syn-active-line: rgba(0, 0, 0, 0.035);
+  --syn-match: rgba(31, 111, 229, 0.12);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app { height: 100%; }
+
+h1, h2, h3 {
+  font-family: var(--display);
+  font-weight: 600;
+  margin: 0;
+  letter-spacing: 0.005em;
+}
+h1 { font-size: 1.75rem; line-height: 1.15; }
+h2 { font-size: 1.25rem; line-height: 1.2; }
+h3 { font-size: 1.02rem; line-height: 1.25; }
+p { margin: 0; }
+
+a { color: var(--blue); }
+code, .mono { font-family: var(--mono); font-size: 0.86em; font-variant-ligatures: none; }
+.num { font-family: var(--display); font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.small { font-size: 0.87rem; }
+
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* Buttons: primary is solid ink, the rest are outlined. Danger only where it ends something. */
+button, .btn {
+  font: inherit;
+  font-weight: 500;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-s);
+  padding: 0.38rem 0.8rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+  line-height: 1.3;
+}
+button:hover:not(:disabled) { background: var(--raised); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary { background: var(--button); color: var(--button-ink); border-color: var(--button); }
+button.primary:hover:not(:disabled) { background: var(--button); filter: brightness(0.92); }
+button.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+button.danger:hover:not(:disabled) { background: var(--red-soft); }
+button.ghost { border-color: transparent; color: var(--ink-2); }
+button.ghost:hover:not(:disabled) { background: var(--raised); color: var(--ink); }
+button.small { padding: 0.2rem 0.55rem; font-size: 0.87rem; }
+
+input, select, textarea {
+  font: inherit;
+  color: var(--ink);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  padding: 0.34rem 0.55rem;
+  min-width: 0;
+}
+input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--focus); }
+input[type="number"] { font-family: var(--display); font-variant-numeric: tabular-nums; font-size: 1rem; }
+input[type="checkbox"] { accent-color: var(--blue); width: 1rem; height: 1rem; margin: 0; }
+input[type="range"] { accent-color: var(--ink-2); padding: 0; background: none; border: none; }
+select { padding-right: 1.6rem; }
+textarea { font-family: var(--mono); font-size: 0.86rem; line-height: 1.55; resize: vertical; }
+
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-weight: 500; color: var(--muted); font-size: 0.87rem; }
+th, td { padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); }
+td.r, th.r { text-align: right; }
+
+/* Status dots: running is turf, the rest by severity */
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; background: var(--faint); }
+.dot.running, .dot.ok { background: var(--turf); box-shadow: 0 0 0 3px var(--turf-soft); }
+.dot.starting, .dot.stopping, .dot.warn { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
+.dot.ended, .dot.failed, .dot.fail { background: var(--red); }
+.dot.info { background: var(--blue); }
+
+.blue { color: var(--blue); }
+.orange { color: var(--orange); }
+
+/* A plain section: hairline top, no box. Panels (boxed) are reserved for things you act in. */
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); }
+
+.scroll { overflow: auto; }
+.row { display: flex; align-items: center; gap: 0.6rem; }
+.col { display: flex; flex-direction: column; gap: 0.6rem; }
+.grow { flex: 1; min-width: 0; }
+.wrap { flex-wrap: wrap; }
+.spacer { flex: 1; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line); border-radius: 10px; border: 2px solid var(--bg); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* uPlot in our colors */
+.uplot { font-family: var(--font); color: var(--muted); }
+.u-legend { font-size: 0.82rem; }
+.u-legend .u-marker { border-radius: 2px; }
+.u-select { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
