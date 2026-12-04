@@ -242,30 +242,31 @@
         </div>
       </div>
       <table class="rewards">
-        <thead><tr><th>Component</th><th>Weight</th><th>Own shaping</th><th>Spirit</th><th>Opponent</th><th></th></tr></thead>
+        <colgroup><col /><col class="c-weight" /><col class="c-own" /><col class="c-num" /><col class="c-num" /><col class="c-reset" /></colgroup>
+        <thead><tr><th>Component</th><th>Weight</th><th class="c">Own shaping</th><th>Spirit</th><th>Opponent</th><th></th></tr></thead>
         <tbody>
           {#each REWARDS as r (r.key)}
             {@const spec = rewardSpec(sectionOf(value, "rewards")[r.key], r.default)}
             {@const on = spec.weight !== 0}
             {@const explicit = isSet("rewards", r.key)}
-            <tr class:off={!on}>
+            <tr class:off={!on} class:has-mods={on && !!r.modifiers}>
               <td>
                 <div class="rname" class:explicit>{r.label}</div>
                 <div class="help">{r.help}</div>
               </td>
-              <td><input type="number" step="any" value={spec.weight} oninput={(e) => { const n = Number((e.target as HTMLInputElement).value); if (Number.isFinite(n)) setReward(r.key, n, spec.shaping); }} /></td>
-              <td><input type="checkbox" checked={!!spec.shaping} onchange={(e) => setReward(r.key, spec.weight, (e.target as HTMLInputElement).checked ? [0, 0] : null)} aria-label="{r.label}: own team shaping" /></td>
-              <td>
+              <td><div class="cell"><input type="number" step="any" value={spec.weight} oninput={(e) => { const n = Number((e.target as HTMLInputElement).value); if (Number.isFinite(n)) setReward(r.key, n, spec.shaping); }} /></div></td>
+              <td><div class="cell c"><input type="checkbox" checked={!!spec.shaping} onchange={(e) => setReward(r.key, spec.weight, (e.target as HTMLInputElement).checked ? [0, 0] : null)} aria-label="{r.label}: own team shaping" /></div></td>
+              <td><div class="cell">
                 {#if spec.shaping}
-                  <input class="small-num" type="number" min="0" max="1" step="0.05" value={spec.shaping[0]} oninput={(e) => setReward(r.key, spec.weight, [Number((e.target as HTMLInputElement).value), spec.shaping![1]])} aria-label="{r.label}: team spirit" />
+                  <input type="number" min="0" max="1" step="0.05" value={spec.shaping[0]} oninput={(e) => setReward(r.key, spec.weight, [Number((e.target as HTMLInputElement).value), spec.shaping![1]])} aria-label="{r.label}: team spirit" />
                 {:else}<span class="faint">default</span>{/if}
-              </td>
-              <td>
+              </div></td>
+              <td><div class="cell">
                 {#if spec.shaping}
-                  <input class="small-num" type="number" min="0" max="1" step="0.05" value={spec.shaping[1]} oninput={(e) => setReward(r.key, spec.weight, [spec.shaping![0], Number((e.target as HTMLInputElement).value)])} aria-label="{r.label}: opponent scale" />
+                  <input type="number" min="0" max="1" step="0.05" value={spec.shaping[1]} oninput={(e) => setReward(r.key, spec.weight, [spec.shaping![0], Number((e.target as HTMLInputElement).value)])} aria-label="{r.label}: opponent scale" />
                 {:else}<span class="faint">default</span>{/if}
-              </td>
-              <td class="r">{#if explicit}<button class="ghost small" onclick={() => unset("rewards", r.key)} title="Default weight {r.default}">Use default</button>{/if}</td>
+              </div></td>
+              <td><div class="cell r">{#if explicit}<button class="ghost small" onclick={() => unset("rewards", r.key)} title="Default weight {r.default}">Use default</button>{/if}</div></td>
             </tr>
             {#if on && r.modifiers}
               <tr class="mods">
@@ -416,23 +417,57 @@
     margin-top: 0.7rem;
   }
   .rewards {
+    --row-h: 2.2rem;
     margin-top: 1.2rem;
+    table-layout: fixed;
   }
+  .rewards .c-weight {
+    width: 8.5rem;
+  }
+  .rewards .c-own {
+    width: 7.5rem;
+  }
+  .rewards .c-num {
+    width: 6.5rem;
+  }
+  .rewards .c-reset {
+    width: 7.5rem;
+  }
+  .rewards th,
   .rewards td {
     vertical-align: top;
     padding: 0.6rem 0.75rem 0.6rem 0;
   }
+  .rewards th:last-child,
+  .rewards td:last-child {
+    padding-right: 0;
+  }
+  .rewards th.c {
+    text-align: center;
+  }
+  /* each control sits on a line as tall as an input, level with the component name */
+  .rewards .cell {
+    display: flex;
+    align-items: center;
+    height: var(--row-h);
+  }
+  .rewards .cell.c {
+    justify-content: center;
+  }
+  .rewards .cell.r {
+    justify-content: flex-end;
+  }
   .rewards input[type="number"] {
-    width: 7rem;
-  }
-  .rewards input.small-num {
-    width: 5rem;
-  }
-  .rewards td:first-child {
-    max-width: 30rem;
+    width: 100%;
   }
   .rname {
     font-weight: 500;
+    min-height: var(--row-h);
+    display: flex;
+    align-items: center;
+  }
+  tr.has-mods td {
+    border-bottom: none;
   }
   .rname.explicit::before {
     content: "";
