@@ -2,8 +2,9 @@
 //! (`metrics.jsonl`), its console output (`train.log`, when the GUI started it), snapshots, and
 //! starting / saving / stopping training.
 //!
-//! Training runs as its own process with its output going to a file, so it keeps running when the
-//! GUI closes and the GUI picks it up again from the checkpoint folder.
+//! Training runs as its own process with its output going to a file, so it keeps running through
+//! an update of the GUI, which picks it up again from the checkpoint folder. Closing the GUI asks
+//! every training run to save and stop.
 
 use crate::settings::{self, Settings};
 use serde::Serialize;
@@ -263,7 +264,7 @@ pub fn start(s: &Settings, config: &str, launched: &mut Launched) -> Result<Path
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // No console window, and not in the GUI's process group (closing the GUI must not stop it)
+        // No console window, and not in the GUI's process group (it ends through STOP when the GUI closes, not with it)
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
@@ -306,6 +307,33 @@ pub fn request_save(dir: &Path) -> Result<(), String> {
 pub fn kill(root: &Path, dir: &Path, launched: &Launched) -> Result<(), String> {
     let pid = summary(root, dir, launched).pid.ok_or("this run has no training process")?;
     if crate::procs::kill(pid, "train") { Ok(()) } else { Err(format!("could not end process {pid}")) }
+}
+
+/// Asks every run that is training to save and stop (the GUI is closing). Returns how many.
+pub fn stop_all(root: &Path, launched: &Launched) -> usize {
+    discover(root)
+        .iter()
+        .filter(|d| matches!(summary(root, d, launched).status, "running" | "starting"))
+        .filter(|d| request_stop(d).is_ok())
+        .count()
+}
+
+/// Deletes a run's checkpoint folder with everything in it. Only a folder `discover` lists (so
+/// never the workspace or an arbitrary path), and not while its training process is alive.
+pub fn delete(root: &Path, dir: &Path, launched: &mut Launched) -> Result<(), String> {
+    let key = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+    let is_listed = discover(root).iter().any(|d| d.canonicalize().is_ok_and(|c| c == key));
+    let root_key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if !is_listed || root_key.starts_with(&key) {
+        return Err(format!("{} is not a run folder", dir.display()));
+    }
+    let s = summary(root, dir, launched);
+    if matches!(s.status, "running" | "starting" | "stopping") {
+        return Err(format!("{} is still training: stop it first", s.dir));
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| format!("could not delete {}: {e}", s.dir))?;
+    launched.remove(&key);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -393,5 +421,26 @@ mod tests {
         write_lines(&dir.join(HISTORY), &[json!({"event": "stop"})]);
         assert_eq!(summary(&dir, &dir, &launched).status, "stopped");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delete_only_listed_runs_that_are_not_training() {
+        let root = temp_dir("delete");
+        for d in ["crates/env", "apps/train", "checkpoints/old", "other"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::write(root.join("other/policy.mlp"), "").unwrap();
+        let old = root.join("checkpoints/old");
+        write_lines(&old.join(HISTORY), &[json!({"event": "start", "time": 1.0, "pid": u32::MAX - 7}), json!({"event": "stop"})]);
+        let mut launched = Launched::new();
+
+        // Not runs the app lists
+        assert!(delete(&root, &root, &mut launched).is_err());
+        assert!(delete(&root, &root.join("other"), &mut launched).is_err());
+        assert!(delete(&root, &root.join("crates"), &mut launched).is_err());
+        delete(&root, &old, &mut launched).unwrap();
+        assert!(!old.exists() && root.join("crates/env").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

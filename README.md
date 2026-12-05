@@ -410,7 +410,7 @@ On first start a setup check walks through what training needs on the machine an
 | Code | An editor for the rlf files: file tree, tabs, syntax highlighting (Rust, TOML, CUDA, Python), find and replace, search across files, new / rename / delete. Build from there; compiler errors in any output are links to the line. |
 | Build | `cargo build --release` of the apps, showing which are missing or older than the source |
 
-Training started from the app runs as its own process with its output in `train.log`, so it keeps going when the app closes; the app finds it again from the checkpoint folder. Charts come from `metrics.jsonl`, so runs started from a terminal show up too. Play, eval, bench and builds end with the app.
+Training started from the app runs as its own process with its output in `train.log`, so it keeps going through an app update; closing the app asks every run that is training to save and stop. The app finds runs again from the checkpoint folder. Charts come from `metrics.jsonl`, so runs started from a terminal show up too. Play, eval, bench and builds end with the app.
 
 Front-end work with hot reload: run `npm run dev` in `apps/gui/ui`, then `cargo run -p gui --no-default-features` (the window then loads the dev server instead of the built files).
 

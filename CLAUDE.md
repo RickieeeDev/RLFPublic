@@ -24,7 +24,8 @@ what it doesn't: how the pieces were put together and the things that are easy t
   workspace, unless it runs from inside a checkout, which it then uses instead. A manifest
   (`.rlf-manifest.json`) records hashes, so updates replace only files the user hasn't edited.
 - Training started from the app is a detached process logging to `train.log` in the checkpoint
-  folder, so it survives the app closing. The app finds runs again through `metrics.jsonl`
+  folder, so it survives an app update. Closing the app writes STOP into every training run's folder
+  (`runs::stop_all`), so they save and exit. The app finds runs again through `metrics.jsonl`
   (written by `apps/train/src/history.rs`) and the process id in its `start` line.
 - `train` also reacts to files in the checkpoint folder: `STOP` saves and exits, `SAVE` saves and
   keeps going.

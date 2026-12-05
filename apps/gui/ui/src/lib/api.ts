@@ -165,6 +165,7 @@ export const api = {
   cancelStop: (dir: string) => invoke<void>("cancel_stop", { dir }),
   saveNow: (dir: string) => invoke<void>("save_now", { dir }),
   killTraining: (dir: string) => invoke<void>("kill_training", { dir }),
+  deleteRun: (dir: string) => invoke<void>("delete_run", { dir }),
   listEvals: () => invoke<EvalReport[]>("list_evals"),
 
   startApp: (name: string, args: string[], title: string) => invoke<number>("start_app", { name, args, title }),

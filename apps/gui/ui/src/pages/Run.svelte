@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { ask } from "@tauri-apps/plugin-dialog";
   import { api, type ConfigFile, type EvalReport, type RunSummary } from "../lib/api";
   import { app } from "../lib/state.svelte";
   import { HistoryFeed, rollingSum, smooth, type Col } from "../lib/history";
@@ -174,6 +175,11 @@
     await app.try(() => api.killTraining(dir), "Training process ended");
     refresh();
   }
+  async function remove() {
+    if (!(await ask(`Delete ${dir} with all its snapshots, history and console output? This can't be undone.`, { title: "Delete run", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }))) return;
+    if ((await app.try(() => api.deleteRun(dir), `Deleted ${dir}`)) === undefined) return;
+    app.go({ page: "runs" });
+  }
   async function resume() {
     if (!configPath) return;
     const d = await app.try(() => api.startTraining(configPath), "Training started");
@@ -202,6 +208,9 @@
       {/if}
       <button onclick={() => app.go({ page: "play", dir })} disabled={!run.snapshots.length}>Watch</button>
       <button onclick={() => app.go({ page: "eval", dir })} disabled={!run.snapshots.length}>Evaluate</button>
+      {#if !["running", "stopping", "starting"].includes(run.status)}
+        <button class="danger" onclick={remove}>Delete</button>
+      {/if}
     {/if}
   {/snippet}
 </PageHeader>

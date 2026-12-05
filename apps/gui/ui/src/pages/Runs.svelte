@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { ask } from "@tauri-apps/plugin-dialog";
   import { api, type RunSummary } from "../lib/api";
   import { app } from "../lib/state.svelte";
   import { ago, num, si, STATUS_TEXT } from "../lib/format";
@@ -31,11 +32,27 @@
   }
 
   const val = (r: RunSummary, k: string) => (r.last?.[k] as number | undefined) ?? null;
+  const LIVE = ["running", "starting", "stopping"];
+  const picked = $derived((runs ?? []).filter((r) => selected.includes(r.dir)));
+  const comparable = $derived(picked.length > 1 && picked.every((r) => r.has_history));
+  const deletable = $derived(picked.length > 0 && picked.every((r) => !LIVE.includes(r.status)));
+
+  async function remove() {
+    const dirs = picked.map((r) => r.dir);
+    const what = dirs.length === 1 ? dirs[0] : `these ${dirs.length} runs`;
+    if (!(await ask(`Delete ${what} with all snapshots, history and console output? This can't be undone.`, { title: "Delete runs", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }))) return;
+    let n = 0;
+    for (const d of dirs) if ((await app.try(() => api.deleteRun(d))) !== undefined) n++;
+    if (n) app.toast(n === 1 ? `Deleted ${dirs.length === 1 ? dirs[0] : "1 run"}` : `Deleted ${n} runs`);
+    selected = [];
+    load();
+  }
 </script>
 
 <PageHeader title="Runs" sub="Every checkpoint folder, whether it was started here or from a terminal.">
   {#snippet actions()}
-    <button disabled={selected.length < 2} onclick={() => app.go({ page: "compare", dirs: selected })}>Compare {selected.length > 1 ? selected.length : ""}</button>
+    <button class="danger" disabled={!deletable} onclick={remove} title={picked.some((r) => LIVE.includes(r.status)) ? "Stop training first" : "Delete the selected runs"}>Delete {picked.length || ""}</button>
+    <button disabled={!comparable} onclick={() => app.go({ page: "compare", dirs: selected })}>Compare {selected.length > 1 ? selected.length : ""}</button>
     <button class="primary" onclick={() => (starting = true)}>Start training</button>
   {/snippet}
 </PageHeader>
@@ -66,7 +83,7 @@
         {#each runs as r (r.dir)}
           <tr class="run" onclick={() => app.go({ page: "run", dir: r.dir })}>
             <td class="check" onclick={(e) => e.stopPropagation()}>
-              <input type="checkbox" checked={selected.includes(r.dir)} onchange={() => toggle(r.dir)} aria-label="Select {r.name} to compare" disabled={!r.has_history} />
+              <input type="checkbox" checked={selected.includes(r.dir)} onchange={() => toggle(r.dir)} aria-label="Select {r.name}" />
             </td>
             <td>
               <div class="name">{r.name}</div>

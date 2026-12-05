@@ -181,6 +181,11 @@ fn kill_training(app: State<App>, dir: String) -> Res<()> {
 }
 
 #[tauri::command(async)]
+fn delete_run(app: State<App>, dir: String) -> Res<()> {
+    runs::delete(&app.root()?, &app.run_dir(&dir)?, &mut app.launched.lock().unwrap())
+}
+
+#[tauri::command(async)]
 fn list_evals(app: State<App>) -> Res<Vec<setup::EvalReport>> {
     Ok(setup::evals(&app.root()?))
 }
@@ -325,9 +330,15 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Play, eval, bench and builds end with the GUI; training keeps running
+            // Play, eval, bench and builds end with the GUI. Training gets a STOP: it saves after
+            // its current iteration and exits. (An update closes the app without this event, so
+            // training keeps running through one.)
             if let tauri::WindowEvent::Destroyed = event {
-                window.state::<App>().jobs.kill_all();
+                let app = window.state::<App>();
+                app.jobs.kill_all();
+                if let Ok(root) = app.root() {
+                    runs::stop_all(&root, &app.launched.lock().unwrap());
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -353,6 +364,7 @@ fn main() {
             cancel_stop,
             save_now,
             kill_training,
+            delete_run,
             list_evals,
             start_app,
             start_build,
