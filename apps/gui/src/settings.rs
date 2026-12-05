@@ -75,6 +75,16 @@ impl Settings {
         if self.python.is_empty() { "python".into() } else { self.python.clone() }
     }
 
+    /// The rocketsim-viewer executable: the setting (a path, or a name looked up like `which`),
+    /// else ROCKETSIM_VIEWER from the environment, else `rocketsim-viewer` on PATH or in
+    /// ~/.cargo/bin, where the Setup page installs it
+    pub fn viewer(&self) -> Option<PathBuf> {
+        if !self.viewer.is_empty() {
+            return Some(which_program(&self.viewer));
+        }
+        std::env::var_os("ROCKETSIM_VIEWER").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| which("rocketsim-viewer"))
+    }
+
     /// Environment for builds and the apps
     pub fn env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
@@ -84,8 +94,10 @@ impl Settings {
         if !self.cuda_path.is_empty() {
             env.push(("CUDA_PATH".into(), self.cuda_path.clone()));
         }
-        if !self.viewer.is_empty() {
-            env.push(("ROCKETSIM_VIEWER".into(), self.viewer.clone()));
+        // Always pass the full path: play looks only on PATH, which for an app started from the
+        // Start menu usually lacks ~/.cargo/bin
+        if let Some(viewer) = self.viewer() {
+            env.push(("ROCKETSIM_VIEWER".into(), viewer.to_string_lossy().into_owned()));
         }
         env
     }

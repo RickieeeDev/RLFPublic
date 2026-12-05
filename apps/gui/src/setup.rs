@@ -163,8 +163,7 @@ pub fn checks(s: &Settings) -> Vec<Check> {
         });
     }
 
-    let viewer = if s.viewer.is_empty() { std::env::var_os("ROCKETSIM_VIEWER").map(PathBuf::from).or_else(|| settings::which("rocketsim-viewer")) } else { Some(PathBuf::from(&s.viewer)) };
-    out.push(match viewer.filter(|p| p.is_file()) {
+    out.push(match s.viewer().filter(|p| p.is_file()) {
         Some(p) => check("viewer", "RocketSim viewer", "ok", p.display().to_string()),
         None => check("viewer", "RocketSim viewer", "warn", "Not installed: needed to watch a policy (Play).").fix("install-viewer", None),
     });
